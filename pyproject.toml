@@ -78,7 +78,7 @@ addopts = "--strict-config --strict-markers"
 markers = ["mlx: executes the native MLX graph or MLX safetensors operations"]
 
 [tool.uv]
-constraint-dependencies = ["setuptools>=84.1.0", "filelock>=4.2.1", "Pillow>=13,<14"]
+constraint-dependencies = ["setuptools>=84.1.0", "filelock>=4.3.0", "Pillow>=13,<14"]
 environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
 required-environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
 
