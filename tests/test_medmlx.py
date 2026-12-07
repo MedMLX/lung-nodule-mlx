@@ -16,7 +16,7 @@ from medmlx_core.errors import AssetNotReadyError, InvalidInputError
 from medmlx_core.outputs import validate_outputs
 from medmlx_core.typing import MlxRuntime
 
-from lung_nodule_mlx import medmlx, required_shapes
+from lung_nodule_mlx import Precision, medmlx, required_shapes
 from lung_nodule_mlx._typing import FloatArray, Maps, RealArray
 
 WEIGHT_SEED = 20261007
@@ -146,7 +146,8 @@ def test_runner_maps_prepared_grid_to_upstream_world_boxes(
 
 
 @pytest.mark.parametrize(
-    "problem", ["missing_image", "non_bool_resample", "existing_output", "dangling_output"]
+    "problem",
+    ["missing_image", "non_bool_resample", "bad_precision", "existing_output", "dangling_output"],
 )
 def test_run_rejects_bad_arguments_before_downloading_weights(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, problem: str
@@ -159,10 +160,13 @@ def test_run_rejects_bad_arguments_before_downloading_weights(
 
     monkeypatch.setattr(core_weights, "weights_dir", download)
     image, output, resample = write_volume(tmp_path), tmp_path / "out", False
+    precision: Precision = "source-fp32"
     if problem == "missing_image":
         image = tmp_path / "absent.nii"
     elif problem == "non_bool_resample":
         resample = cast(bool, 1)
+    elif problem == "bad_precision":
+        precision = cast(Precision, "fp16")
     elif problem == "existing_output":
         output.mkdir()
         (output / "detections.json").write_bytes(b"earlier output")
@@ -170,7 +174,12 @@ def test_run_rejects_bad_arguments_before_downloading_weights(
         output.mkdir()
         (output / "detections.json").symlink_to(tmp_path / "absent.json")
     with pytest.raises(InvalidInputError):
-        medmlx.run(image_path=image, output_dir=output, resample_raw_input=resample)
+        medmlx.run(
+            image_path=image,
+            output_dir=output,
+            resample_raw_input=resample,
+            precision=precision,
+        )
     if problem == "dangling_output":
         assert (output / "detections.json").is_symlink()
 
@@ -205,3 +214,32 @@ def test_run_rejects_missing_and_mismatched_weights(
             limit_after_run = mx.set_cache_limit(original_limit)
         assert limit_after_run == CALLER_CACHE_LIMIT, folder.name
     assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.mlx
+def test_run_supports_fast_precisions(tmp_path: Path, weights_file: Path) -> None:
+    """Runner supports ``fast-fp32`` and ``fast-fp16`` and records the selected precision."""
+    source = write_volume(tmp_path)
+    expected = load(REAL_REFERENCES / "runner_raw.npz")
+    atol = runner_atol("runner_raw")
+    for precision in cast(tuple[Precision, ...], ("fast-fp32", "fast-fp16")):
+        output = tmp_path / f"out_{precision}"
+        output.mkdir()
+        result = medmlx.run(
+            image_path=str(source),
+            weights_path=str(weights_file.parent),
+            output_dir=str(output),
+            resample_raw_input=True,
+            precision=precision,
+        )
+        assert result["details"]["precision"] == precision
+        rows = json.loads(Path(result["outputs"]["bundle_detections"]).read_text())
+        assert len(rows) == 1
+        if precision == "fast-fp32":
+            for key, column in (("world_lps", "box"), ("world_scores", "label_scores")):
+                np.testing.assert_allclose(
+                    np.asarray(rows[0][column], dtype=np.float64),
+                    cast(RealArray, expected[key]).astype(np.float64),
+                    rtol=0,
+                    atol=atol[key],
+                )

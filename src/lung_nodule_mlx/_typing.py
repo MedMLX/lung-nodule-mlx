@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import NotRequired, Protocol, TypedDict
+from typing import Literal, NotRequired, Protocol, TypedDict
 
 import numpy as np
 from medmlx_core.outputs import RunResult as _RunResult
@@ -13,6 +13,7 @@ type FloatArray = NDArray[np.float32]
 type DoubleArray = NDArray[np.float64]
 type RealArray = NDArray[np.bool_ | np.integer | np.floating]
 type Maps = dict[str, list[FloatArray]]
+type Precision = Literal["source-fp32", "fast-fp32", "fast-fp16"]
 
 
 class NiftiHeader(Protocol):
@@ -99,6 +100,7 @@ class RunDetails(TypedDict):
     prepared_affine: list[list[float]]
     padded_shape: list[int]
     dtype: str
+    precision: Precision
     device: str
     peak_memory_bytes: int | None
 

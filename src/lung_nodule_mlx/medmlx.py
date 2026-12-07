@@ -25,6 +25,7 @@ from lung_nodule_mlx._typing import (
     DoubleArray,
     FloatArray,
     NiftiIo,
+    Precision,
     RunResult,
 )
 
@@ -230,6 +231,7 @@ def run(
     output_dir: PathLike,
     overwrite: bool = False,
     resample_raw_input: bool = True,
+    precision: Precision = "source-fp32",
 ) -> RunResult:
     """Detect lung nodule candidates in one chest CT volume.
 
@@ -265,6 +267,11 @@ def run(
             a preflight check, not protection against concurrent path changes.
         resample_raw_input: Resample the CT to the bundle grid (default ``True``).
             ``False`` requires inputs already on that grid and rejects others.
+        precision: ``source-fp32`` (default) keeps the exact ``mx.conv3d`` FP32
+            graph. ``fast-fp32`` uses M5 NAX split-FP16 for stride-1 3x3x3
+            convolutions; ``fast-fp16`` runs those 3x3x3 convolutions in native
+            FP16 while keeping normalization, 1x1 convs, heads and box decoding
+            in FP32.
 
     Returns:
         ``outputs`` maps ``detections`` to ``detections.json``, a
@@ -293,6 +300,8 @@ def run(
     source = input_file("image_path", image_path)
     if not isinstance(cast(object, resample_raw_input), bool):
         raise InvalidInputError("resample_raw_input must be true or false")
+    if precision not in {"source-fp32", "fast-fp32", "fast-fp16"}:
+        raise InvalidInputError(f"Unknown lung nodule precision {precision!r}")
     targets = output_targets(
         output_dir, {"detections": DETECTIONS, "bundle_detections": BUNDLE_DETECTIONS},
         overwrite=overwrite, inputs=[source],
@@ -319,7 +328,11 @@ def run(
             mx.reset_peak_memory()
             weights = load_weights(network_file)
             mx.eval(weights)
-            network = RetinaNet(weights, mx=mx)
+            network = (
+                RetinaNet(weights, mx=mx)
+                if precision == "source-fp32"
+                else RetinaNet(weights, mx=mx, precision=precision)
+            )
             maps, shape = predict_maps(image, network)
             peak_memory_bytes = mx.get_peak_memory()
         finally:
@@ -361,6 +374,7 @@ def run(
             "prepared_affine": affine.tolist(),
             "padded_shape": list(shape),
             "dtype": "float32",
+            "precision": precision,
             "device": str(mx.default_device()),
             "peak_memory_bytes": peak_memory_bytes,
         },

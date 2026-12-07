@@ -1,5 +1,6 @@
 """Native MLX implementation of MONAI 3D RetinaNet lung nodule detector."""
 
+from lung_nodule_mlx._typing import Precision
 from lung_nodule_mlx.boxes import boxes_to_world
 from lung_nodule_mlx.medmlx import run
 from lung_nodule_mlx.mlx_detector import (
@@ -22,6 +23,7 @@ __all__ = [
     "DIVISIBLE",
     "PATCH",
     "Maps",
+    "Precision",
     "RetinaNet",
     "anchors",
     "boxes_to_world",

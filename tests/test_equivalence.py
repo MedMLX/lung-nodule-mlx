@@ -241,3 +241,32 @@ def test_multi_slab_convolution_preserves_outputs(stride: tuple[int, int, int]) 
     np.testing.assert_array_equal(observed, cast(FloatArray, np.asarray(retained)))
     # Native full-volume and slab kernels may choose different FP32 contractions.
     np.testing.assert_allclose(observed, cast(FloatArray, np.asarray(direct)), rtol=0, atol=2e-6)
+
+
+@pytest.mark.mlx
+def test_retinanet_fast_precisions_and_nax_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``fast-fp32`` and ``fast-fp16`` keep float32 outputs and support NAX fallback."""
+    from medmlx_core.runtime import import_mlx
+
+    mx = cast(MlxRuntime, import_mlx())
+    saved = reference("retinanet")
+    weights = seeded_weights(required_shapes(), int(saved["weight_seed"]), mx)
+    image = cast(FloatArray, saved["image"])
+
+    fast_fp32 = RetinaNet(weights, mx=mx, precision="fast-fp32")(image)
+    fast_fp16 = RetinaNet(weights, mx=mx, precision="fast-fp16")(image)
+    for key in ("classification", "box_regression"):
+        for level in range(3):
+            expected = cast(RealArray, saved[f"{key}_{level}"])
+            assert fast_fp32[key][level].dtype == np.float32
+            assert fast_fp16[key][level].dtype == np.float32
+            np.testing.assert_allclose(fast_fp32[key][level], expected, rtol=0, atol=2e-6)
+            np.testing.assert_allclose(fast_fp16[key][level], expected, rtol=1e-2, atol=5e-3)
+
+    monkeypatch.setenv("MEDMLX_NAX_CONV", "0")
+    fallback = RetinaNet(weights, mx=mx, precision="fast-fp32")(image)
+    for key in ("classification", "box_regression"):
+        for level in range(3):
+            np.testing.assert_allclose(
+                fallback[key][level], cast(RealArray, saved[f"{key}_{level}"]), rtol=0, atol=2e-6
+            )

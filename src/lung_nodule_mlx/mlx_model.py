@@ -13,9 +13,10 @@ from typing import TYPE_CHECKING, Literal, cast
 
 import numpy as np
 from medmlx_core.layout import to_ncdhw, to_ndhwc
+from medmlx_core.nax_conv import PackedWeightCache, nax_available, nax_conv3d, nax_conv3d_beneficial
 from medmlx_core.typing import MlxRuntime
 
-from lung_nodule_mlx._typing import FloatArray, Maps
+from lung_nodule_mlx._typing import FloatArray, Maps, Precision
 
 if TYPE_CHECKING:
     from mlx.core import array
@@ -85,18 +86,94 @@ class RetinaNet:
         *,
         mx: MlxRuntime,
         conv_output_policy: Literal["bounded", "concatenate"] = "bounded",
+        precision: Precision = "source-fp32",
     ) -> None:
         """Bind weights and choose bounded slab storage or faster concatenation.
 
         ``bounded`` fills one output, releasing each completed slab. ``concatenate``
         retains all slabs until concatenation and can use more memory for less copying.
         Both use identical convolution arithmetic and whole-volume normalization.
+        ``precision`` selects ``source-fp32`` (``mx.conv3d``), ``fast-fp32``
+        (M5 NAX split-FP16 for stride-1 3x3x3 convolutions), or ``fast-fp16``
+        (M5 NAX native FP16 for stride-1 3x3x3 convolutions with FP32 norms/heads).
         """
         if conv_output_policy not in {"bounded", "concatenate"}:
             raise ValueError("conv_output_policy must be bounded or concatenate")
+        if precision not in {"source-fp32", "fast-fp32", "fast-fp16"}:
+            raise ValueError("precision must be source-fp32, fast-fp32, or fast-fp16")
         self.mx = mx
         self.weights = weights
         self.conv_output_policy = conv_output_policy
+        self.precision = precision
+        self._packed_cache = PackedWeightCache()
+        self._fp16_weights: dict[str, array] = {}
+
+    def _fp16_tensor(self, key: str) -> array:
+        """Return a cached FP16 copy of ``self.weights[key]``."""
+        cached = self._fp16_weights.get(key)
+        if cached is None:
+            cached = self.weights[key].astype(self.mx.float16)
+            self._fp16_weights[key] = cached
+        return cached
+
+    def _nax_conv(
+        self,
+        x: array,
+        p: str,
+        spatial: tuple[int, int, int],
+        out_channels: int,
+        *,
+        bits: int,
+        epilogue: Callable[[array, int, int], array] | None,
+    ) -> array:
+        """Run M5 NAX 3x3x3 stride-1 convolution with bounded slabbing for large grids."""
+        mx = self.mx
+        if bits == 16:
+            w_in = self._fp16_tensor(p + ".weight")
+            bias = (
+                self._fp16_tensor(p + ".bias")
+                if p + ".bias" in self.weights
+                else mx.zeros((out_channels,), dtype=mx.float16)
+            )
+        else:
+            w_in = self.weights[p + ".weight"]
+            bias = (
+                self.weights[p + ".bias"]
+                if p + ".bias" in self.weights
+                else mx.zeros((out_channels,), dtype=mx.float32)
+            )
+        packed = self._packed_cache.get(w_in, layout="ndhwc", mx=mx)
+        length, height, width = spatial
+        slab = 16
+        # Slab high-resolution grids (> ~800 MB FP32 output) so peak MLX memory stays <= 6 GB.
+        if length <= slab or length * height * width * out_channels <= 200_000_000:
+            x_in = x.astype(mx.float16) if bits == 16 else x
+            y = nax_conv3d(x_in, packed, bias, layout="ndhwc", mx=mx)
+            if bits == 16:
+                y = y.astype(mx.float32)
+            if epilogue is not None:
+                y = epilogue(y, 0, length)
+            mx.eval(y)
+            return y
+        out = mx.zeros((x.shape[0], length, height, width, out_channels), dtype=mx.float32)
+        for start in range(0, length, slab):
+            stop = min(start + slab, length)
+            lo, hi = max(0, start - 1), min(length, stop + 1)
+            crop = x[:, lo:hi]
+            if bits == 16:
+                crop = crop.astype(mx.float16)
+            part = nax_conv3d(crop, packed, bias, layout="ndhwc", mx=mx)
+            offset = start - lo
+            part = part[:, offset : offset + (stop - start)]
+            if bits == 16:
+                part = part.astype(mx.float32)
+            if epilogue is not None:
+                part = epilogue(part, start, stop)
+            mx.eval(part)
+            # Evaluate before the next slab so old destination buffers can be donated.
+            out[:, start:stop] = part
+            mx.eval(out)
+        return out
 
     def _conv_slabs(
         self, x: array, p: str, stride: tuple[int, int, int]
@@ -151,7 +228,19 @@ class RetinaNet:
         """
         mx = self.mx
         w = self.weights[p + ".weight"]
-        k = w.shape[1]
+        k = int(w.shape[1])
+        in_c, out_c = int(x.shape[-1]), int(w.shape[0])
+        spatial = (int(x.shape[1]), int(x.shape[2]), int(x.shape[3]))
+        if (
+            self.precision != "source-fp32"
+            and k == 3
+            and stride == (1, 1, 1)
+            and out_c >= 16
+            and nax_available(mx)
+        ):
+            bits = 16 if self.precision == "fast-fp16" else 32
+            if nax_conv3d_beneficial(spatial, in_c, out_c, dtype_bits=bits):
+                return self._nax_conv(x, p, spatial, out_c, bits=bits, epilogue=epilogue)
         pad = k // 2
         length = (x.shape[1] + 2 * pad - k) // stride[0] + 1
         chunks: list[array] = []
