@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Literal, NotRequired, Protocol, TypedDict
 
 import numpy as np
 from medmlx_core.outputs import RunResult as _RunResult
-from numpy.typing import ArrayLike, NDArray
+from numpy.typing import NDArray
 
 type FloatArray = NDArray[np.float32]
 type DoubleArray = NDArray[np.float64]
@@ -24,22 +23,6 @@ class NiftiHeader(Protocol):
         ...
     def set_xyzt_units(self, xyz: str | int | None = None, t: str | int | None = None) -> None:
         """Set the spatial and temporal unit codes in the header."""
-        ...
-
-
-class NiftiImage(Protocol):
-    shape: tuple[int, ...]
-    dataobj: ArrayLike
-    affine: DoubleArray
-    header: NiftiHeader
-
-
-class NiftiIo(Protocol):
-    def load(self, path: str | Path) -> NiftiImage:
-        """Load a NIfTI image from a path."""
-        ...
-    def as_closest_canonical(self, image: NiftiImage) -> NiftiImage:
-        """Reorient an image to the closest canonical axes."""
         ...
 
 

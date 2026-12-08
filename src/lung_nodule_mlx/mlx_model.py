@@ -8,18 +8,60 @@ from __future__ import annotations
 
 import itertools
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from functools import lru_cache
 from math import gcd
 from typing import TYPE_CHECKING, Literal, cast
 
 import numpy as np
+from medmlx_core.group_norm import native_group_norm, native_group_norm_eligible
 from medmlx_core.layout import to_ncdhw, to_ndhwc
 from medmlx_core.nax_conv import PackedWeightCache, nax_available, nax_conv3d, nax_conv3d_beneficial
+from medmlx_core.ops import group_norm_ncdhw
 from medmlx_core.typing import MlxRuntime
 
 from lung_nodule_mlx._typing import FloatArray, Maps, Precision
 
 if TYPE_CHECKING:
     from mlx.core import array
+
+_GROUP_NORM_NATIVE_MAX_BYTES = 256 * 1024**2
+_SLAB_WORKSPACE_BYTES = 256 * 1024**2
+
+
+@dataclass(frozen=True, slots=True)
+class _CompiledOps:
+    """Per-runtime compiled static primitives for RetinaNet."""
+
+    matmul: Callable[[array, array], array]
+    matmul_bias: Callable[[array, array, array], array]
+    bn: Callable[[array, array, array, array, array], array]
+    bn_relu: Callable[[array, array, array, array, array], array]
+    bn_res: Callable[[array, array, array, array, array, array], array]
+    bn_res_relu: Callable[[array, array, array, array, array, array], array]
+
+
+@lru_cache(maxsize=4)
+def _compiled_ops(mx: MlxRuntime) -> _CompiledOps:
+    """Compile static pointwise and 1x1 matmul blocks once per MLX runtime."""
+    return _CompiledOps(
+        matmul=mx.compile(lambda x, w: x @ w),
+        matmul_bias=mx.compile(lambda x, w, b: x @ w + b),
+        bn=mx.compile(
+            lambda x, w, b, rm, rv: (x - rm) * (w * mx.rsqrt(rv + 1e-5)) + b
+        ),
+        bn_relu=mx.compile(
+            lambda x, w, b, rm, rv: mx.maximum((x - rm) * (w * mx.rsqrt(rv + 1e-5)) + b, 0)
+        ),
+        bn_res=mx.compile(
+            lambda x, w, b, rm, rv, res: (x - rm) * (w * mx.rsqrt(rv + 1e-5)) + b + res
+        ),
+        bn_res_relu=mx.compile(
+            lambda x, w, b, rm, rv, res: mx.maximum(
+                (x - rm) * (w * mx.rsqrt(rv + 1e-5)) + b + res, 0
+            )
+        ),
+    )
 
 
 def required_shapes() -> dict[str, tuple[int, ...]]:
@@ -107,6 +149,73 @@ class RetinaNet:
         self.precision = precision
         self._packed_cache = PackedWeightCache()
         self._fp16_weights: dict[str, array] = {}
+        self._1x1_weights: dict[str, array] = {}
+        self._ops = _compiled_ops(mx)
+
+    def _weight_1x1(self, key: str, in_channels: int, out_channels: int) -> array:
+        """Return a cached contiguous ``(in_channels, out_channels)`` matrix for a 1x1x1 conv."""
+        cached = self._1x1_weights.get(key)
+        if cached is None:
+            cached = self.mx.contiguous(
+                self.mx.reshape(self.weights[key], (out_channels, in_channels)).T
+            )
+            self._1x1_weights[key] = cached
+        return cached
+
+    def _conv_1x1(
+        self,
+        x: array,
+        p: str,
+        stride: tuple[int, int, int],
+        out_c: int,
+        epilogue: Callable[[array, int, int], array] | None,
+    ) -> array:
+        """Run a 1x1x1 convolution as compiled matmul, slabbed to bound workspace."""
+        mx = self.mx
+        src = x[:, :: stride[0], :: stride[1], :: stride[2], :] if stride != (1, 1, 1) else x
+        w_2d = self._weight_1x1(p + ".weight", int(src.shape[-1]), out_c)
+        bias = self.weights.get(p + ".bias")
+        length = int(src.shape[1])
+        plane = int(src.shape[2]) * int(src.shape[3]) * out_c
+        slab = max(1, _SLAB_WORKSPACE_BYTES // (4 * plane))
+        if length <= slab:
+            y = (
+                self._ops.matmul_bias(src, w_2d, bias)
+                if bias is not None
+                else self._ops.matmul(src, w_2d)
+            )
+            if epilogue is not None:
+                y = epilogue(y, 0, length)
+            mx.eval(y)
+            return y
+        chunks: list[array] = []
+        out = (
+            mx.zeros(
+                (src.shape[0], length, src.shape[2], src.shape[3], out_c), dtype=src.dtype
+            )
+            if self.conv_output_policy == "bounded"
+            else None
+        )
+        for start in range(0, length, slab):
+            stop = min(start + slab, length)
+            part = (
+                self._ops.matmul_bias(src[:, start:stop], w_2d, bias)
+                if bias is not None
+                else self._ops.matmul(src[:, start:stop], w_2d)
+            )
+            if epilogue is not None:
+                part = epilogue(part, start, stop)
+            mx.eval(part)
+            if out is None:
+                chunks.append(part)
+            else:
+                out[:, start:stop] = part
+                mx.eval(out)
+        if out is not None:
+            return out
+        out = mx.concatenate(chunks, axis=1)
+        mx.eval(out)
+        return out
 
     def _fp16_tensor(self, key: str) -> array:
         """Return a cached FP16 copy of ``self.weights[key]``."""
@@ -231,11 +340,12 @@ class RetinaNet:
         k = int(w.shape[1])
         in_c, out_c = int(x.shape[-1]), int(w.shape[0])
         spatial = (int(x.shape[1]), int(x.shape[2]), int(x.shape[3]))
+        if k == 1:
+            return self._conv_1x1(x, p, stride, out_c, epilogue)
         if (
             self.precision != "source-fp32"
             and k == 3
             and stride == (1, 1, 1)
-            and out_c >= 16
             and nax_available(mx)
         ):
             bits = 16 if self.precision == "fast-fp16" else 32
@@ -268,9 +378,10 @@ class RetinaNet:
 
     def batch_norm(self, x: array, p: str) -> array:
         """Inference-mode batch norm from the stored running statistics (eps 1e-5)."""
-        w, mx = self.weights, self.mx
-        scale = w[p + ".weight"] * mx.rsqrt(w[p + ".running_var"] + 1e-5)
-        return (x - w[p + ".running_mean"]) * scale + w[p + ".bias"]
+        w = self.weights
+        return self._ops.bn(
+            x, w[p + ".weight"], w[p + ".bias"], w[p + ".running_mean"], w[p + ".running_var"]
+        )
 
     def _bn_epilogue(
         self, p: str, *, relu: bool = True, residual: array | None = None
@@ -279,14 +390,16 @@ class RetinaNet:
 
         The operations and their order match the whole-volume graph they replace.
         """
-
-        def apply(y: array, start: int, stop: int) -> array:
-            y = self.batch_norm(y, p)
-            if residual is not None:
-                y = y + residual[:, start:stop]
-            return self.mx.maximum(y, 0) if relu else y
-
-        return apply
+        w = self.weights
+        weight = w[p + ".weight"]
+        bias = w[p + ".bias"]
+        mean = w[p + ".running_mean"]
+        var = w[p + ".running_var"]
+        if residual is not None:
+            fn = self._ops.bn_res_relu if relu else self._ops.bn_res
+            return lambda y, start, stop: fn(y, weight, bias, mean, var, residual[:, start:stop])
+        fn_plain = self._ops.bn_relu if relu else self._ops.bn
+        return lambda y, start, stop: fn_plain(y, weight, bias, mean, var)
 
     def stem(self, x: array) -> array:
         """conv1, bn1, ReLU and MaxPool3d(3, 2, 1), one conv slab at a time.
@@ -393,17 +506,22 @@ class RetinaNet:
     def group_norm_relu(self, x: array, p: str) -> array:
         """GroupNorm (8 groups, eps 1e-5) with affine parameters ``p``, then ReLU.
 
-        Returns a new array filled chunk by chunk. Each group's mean and variance average
-        1024-sample (or smaller, when the group size requires) contiguous blocks of
-        its samples in source order (position-major, then the group's 32 channels),
-        then average the block results: one long FP32 reduction over a full window's
-        50M samples per group drifts beyond the source tolerance. Blocks are formed
-        from depth chunks of whole blocks, at least 4 per group so the block
-        reduction keeps the same Metal kernel as an unchunked pass. The arithmetic
-        per sample matches a whole-volume pass, without its transposed full-volume
-        copies.
+        Activations up to 256 MiB route to ``medmlx_core.group_norm.native_group_norm``
+        (with ``group_norm_ncdhw`` fallback when spatial size is not a multiple of 4)
+        under a single evaluation. Larger head feature maps stay in bounded NDHWC
+        chunks to avoid full-volume layout copies while reducing per-chunk evaluations.
         """
         mx = self.mx
+        weight, bias = self.weights[p + ".weight"], self.weights[p + ".bias"]
+        if x.size * 4 <= _GROUP_NORM_NATIVE_MAX_BYTES:
+            x_nc = to_ncdhw(x, mx)
+            if native_group_norm_eligible(x_nc, 8):
+                y = native_group_norm(x_nc, weight, bias, groups=8, eps=1e-5, silu=False, mx=mx)
+            else:
+                y = group_norm_ncdhw(x_nc, weight, bias, num_groups=8, eps=1e-5, mx=mx)
+            out = mx.maximum(to_ndhwc(y, mx), 0)
+            mx.eval(out)
+            return out
         n, depth, height, width, channels = x.shape
         groups = 8
         size = channels // groups
@@ -422,19 +540,22 @@ class RetinaNet:
             part = mx.reshape(x[:, start:stop], (n, -1, groups, size))
             return mx.reshape(mx.transpose(part, (0, 2, 1, 3)), (n, groups, -1, block))
 
-        def block_mean(values: Callable[[int, int], array]) -> array:
-            """Mean over blocks of per-block means; shape ``(N, groups, 1)``."""
-            means: list[array] = []
-            for start, stop in spans:
-                means.append(mx.mean(values(start, stop), axis=-1))
-                mx.eval(means[-1])
-            return mx.mean(mx.concatenate(means, axis=-1), axis=-1, keepdims=True)
-
-        mean = block_mean(blocks)
-        variance = block_mean(lambda start, stop: mx.square(blocks(start, stop) - mean[..., None]))
+        span_means: list[array] = []
+        for s, e in spans:
+            span_mean = mx.mean(blocks(s, e), axis=-1)
+            mx.eval(span_mean)
+            span_means.append(span_mean)
+        mean = mx.mean(mx.concatenate(span_means, axis=-1), axis=-1, keepdims=True)
+        mx.eval(mean)
+        span_vars: list[array] = []
+        for s, e in spans:
+            span_var = mx.mean(mx.square(blocks(s, e) - mean[..., None]), axis=-1)
+            mx.eval(span_var)
+            span_vars.append(span_var)
+        variance = mx.mean(mx.concatenate(span_vars, axis=-1), axis=-1, keepdims=True)
+        mx.eval(variance)
         shift = mx.reshape(mean, (n, 1, groups, 1))
         scale = mx.reshape(mx.rsqrt(variance + 1e-5), (n, 1, groups, 1))
-        weight, bias = self.weights[p + ".weight"], self.weights[p + ".bias"]
         out = mx.zeros(x.shape, dtype=x.dtype)
         for start, stop in spans:
             part = (mx.reshape(x[:, start:stop], (n, -1, groups, size)) - shift) * scale

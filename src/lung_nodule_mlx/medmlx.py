@@ -15,7 +15,9 @@ import numpy as np
 from medmlx_core.errors import InvalidInputError, ModelExecutionError
 from medmlx_core.files import PathLike, input_file, output_targets, publish
 from medmlx_core.outputs import artifact
+from medmlx_core.transforms import orient, scale_intensity_range
 from medmlx_core.typing import MlxRuntime
+from medmlx_core.volumes import read_volume
 from medmlx_core.weights import load_tensors, weights_file, weights_revision
 
 from lung_nodule_mlx._typing import (
@@ -24,7 +26,6 @@ from lung_nodule_mlx._typing import (
     DetectionRecord,
     DoubleArray,
     FloatArray,
-    NiftiIo,
     Precision,
     RunResult,
 )
@@ -87,62 +88,19 @@ def prepare_image(
             or, without resampling, it is off the bundle grid.
     """
 
-    import zlib
-
-    import nibabel as nib
-    from nibabel.filebasedimages import ImageFileError
-    from nibabel.nifti1 import Nifti1Pair
-
     if not isinstance(cast(object, resample_raw_input), bool):
         raise InvalidInputError("resample_raw_input must be a boolean")
-    try:
-        image = cast(NiftiIo, nib).load(str(path))
-    except (ImageFileError, OSError, zlib.error) as error:
-        # zlib.error: a damaged .nii.gz whose first compressed block holds the header.
-        raise InvalidInputError(f"Lung MLX requires a readable NIfTI image: {path}") from error
-    if not isinstance(cast(object, image), Nifti1Pair):
-        # nibabel also loads MGH, Analyze and other formats, whose headers carry no
-        # NIfTI spatial units.
-        raise InvalidInputError(f"Lung MLX requires a NIfTI image: {path}")
-    if len(image.shape) != 3 or any(n <= 0 for n in image.shape):
-        raise InvalidInputError("Lung MLX requires a scalar 3D NIfTI image")
-    input_affine = np.asarray(image.affine, dtype=np.float64)
-    if not np.isfinite(input_affine).all():
-        raise InvalidInputError("Lung MLX requires finite image data and affine")
-    if np.linalg.matrix_rank(input_affine[:3, :3]) < 3:
-        raise InvalidInputError("Lung MLX requires an invertible image affine")
-    try:
-        image = cast(NiftiIo, nib).as_closest_canonical(image)
-        raw = np.asanyarray(image.dataobj)
-    except (EOFError, OSError, zlib.error) as error:
-        # A truncated or damaged .nii.gz parses its header and fails only when the
-        # voxels are decompressed (EOFError, gzip.BadGzipFile or zlib.error).
-        raise InvalidInputError(f"Lung MLX requires a readable NIfTI image: {path}") from error
-    if np.iscomplexobj(raw):
-        raise InvalidInputError("Lung MLX requires real-valued CT voxels")
-    with np.errstate(over="ignore", invalid="ignore"):
-        data = np.asarray(raw, dtype=np.float32)
-    if not np.isfinite(data).all() or not np.isfinite(image.affine).all():
-        raise InvalidInputError("Lung MLX requires finite image data and affine")
-    try:
-        unit = image.header.get_xyzt_units()[0]
-    except KeyError as error:
-        raise InvalidInputError(_UNITS_ERROR) from error
-    # MONAI's readers ignore xyzt_units, so the bundle treats every affine as mm;
-    # its own SaveImage (and nibabel's default) writes unknown units.
-    millimeter_scale = {"unknown": 1.0, "mm": 1.0, "meter": 1000.0, "micron": 0.001}
-    if unit not in millimeter_scale:
-        raise InvalidInputError(_UNITS_ERROR)
-    affine = np.array(image.affine, dtype=np.float64, copy=True)
-    affine[:3] *= millimeter_scale[unit]
+    volume = read_volume(path, role="image_path", dtype=np.float32)
+    oriented, affine = orient(volume.data[None], volume.affine, "RAS")
+    data = oriented[0]
     from lung_nodule_mlx.spacing import require_bundle_grid, resample_image
 
     if resample_raw_input:
         data, affine = resample_image(data, affine)
     else:
         require_bundle_grid(data.shape, affine)
-    data = np.clip((data - np.float32(-1024)) / np.float32(1324), 0, 1)
-    return np.ascontiguousarray(data[None, None]), affine
+    scaled = scale_intensity_range(data, -1024, 300, 0, 1)
+    return np.ascontiguousarray(scaled[None, None]), affine
 
 
 def bundle_rows(source_image: str, world_lps: FloatArray, scores: FloatArray) -> list[BundleRow]:

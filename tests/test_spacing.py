@@ -74,7 +74,7 @@ def test_prepare_image_rejects_damaged_and_non_nifti_files(tmp_path: Path, probl
         path = tmp_path / "ct.mgz"
         volume = nib.MGHImage(SAVED[f"oriented::{CASES[0]}"], SAVED[f"source_affine::{CASES[0]}"])
         cast(_ImageWriter, nib).save(volume, path)
-    with pytest.raises(InvalidInputError, match="NIfTI image"):
+    with pytest.raises(InvalidInputError, match=r"NIfTI|voxels cannot be read"):
         medmlx.prepare_image(path)
 
 

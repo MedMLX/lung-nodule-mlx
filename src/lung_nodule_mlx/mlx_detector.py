@@ -305,8 +305,14 @@ def predict_maps(
         ``(maps, padded_shape)``, with ``padded_shape`` the spatial shape rounded
         up to multiples of ``DIVISIBLE``.
     """
+    if image.ndim != 5:
+        raise ValueError(f"Expected 5D NCDHW image, got {image.ndim}D")
     original = image.shape[2:]
-    divisible = tuple(math.ceil(n / d) * d for n, d in zip(original, DIVISIBLE, strict=True))
+    if any(n <= 0 for n in original):
+        raise ValueError(f"Image spatial dimensions must be positive, got {original}")
+    if len(roi) != 3 or any(r <= 0 or r % d != 0 for r, d in zip(roi, DIVISIBLE, strict=True)):
+        raise ValueError(f"roi must be three positive multiples of {DIVISIBLE}, got {roi}")
+    divisible = tuple(((n + d - 1) // d) * d for n, d in zip(original, DIVISIBLE, strict=True))
     padded = np.pad(
         image, ((0, 0), (0, 0), *((0, n - o) for o, n in zip(original, divisible, strict=True)))
     )
@@ -335,12 +341,24 @@ def predict_maps(
         maps = network(padded[(slice(None), slice(None), *crop)])
         for key in combined:
             for level, output in enumerate(maps[key]):
-                scale = tuple(o / r for o, r in zip(output.shape[2:], roi, strict=True))
-                full_shape = tuple(int(n * z) for n, z in zip(shape, scale, strict=True))
-                region = tuple(
-                    slice(int(s * z), int((s + r) * z))
-                    for s, r, z in zip(start, roi, scale, strict=True)
-                )
+                out_spatial = output.shape[2:]
+                full_shape_list: list[int] = []
+                region_list: list[slice] = []
+                for o, r, s, n in zip(out_spatial, roi, start, shape, strict=True):
+                    if o <= 0 or r % o != 0:
+                        raise ValueError(
+                            f"Output spatial shape {out_spatial} must evenly divide roi {roi}"
+                        )
+                    stride = r // o
+                    if n % stride != 0:
+                        raise ValueError(
+                            f"Window stride {stride} must evenly divide padded shape {shape}"
+                        )
+                    full_shape_list.append(n // stride)
+                    offset = (s * o) // r
+                    region_list.append(slice(offset, offset + o))
+                full_shape = tuple(full_shape_list)
+                region = tuple(region_list)
                 if index == 0:
                     combined[key].append(np.zeros((1, output.shape[1], *full_shape), np.float32))
                     if key == "classification":
@@ -351,10 +369,24 @@ def predict_maps(
     for key, outputs in combined.items():
         for level, output in enumerate(outputs):
             output /= counts[level]
-            scale = tuple(o / n for o, n in zip(output.shape[2:], shape, strict=True))
-            crop = tuple(
-                slice(round(b * z), round((b + d) * z))
-                for b, d, z in zip(before, divisible, scale, strict=True)
-            )
-            combined[key][level] = output[(slice(None), slice(None), *crop)]
+            crop_slices: list[slice] = []
+            for o, n, b, d in zip(output.shape[2:], shape, before, divisible, strict=True):
+                if o <= 0 or n % o != 0:
+                    raise ValueError(
+                        f"Output spatial shape {output.shape[2:]} must evenly divide shape {shape}"
+                    )
+                stride = n // o
+                if d % stride != 0:
+                    raise ValueError(
+                        f"Divisible extent {d} must be divisible by output stride {stride}"
+                    )
+                start_idx = b // stride
+                extent = d // stride
+                if start_idx < 0 or extent <= 0 or start_idx + extent > o:
+                    raise ValueError(
+                        f"Invalid unpad slice [{start_idx}:{start_idx + extent}] "
+                        f"for output extent {o}"
+                    )
+                crop_slices.append(slice(start_idx, start_idx + extent))
+            combined[key][level] = output[(slice(None), slice(None), *crop_slices)]
     return combined, divisible
