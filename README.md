@@ -1,16 +1,18 @@
 <div align="center">
 
-# lung-nodule-mlx
+# RetinaNet
 
 Detect lung nodule candidates in 3D chest CT with MONAI RetinaNet and native MLX.
 
-[![PyPI](https://img.shields.io/pypi/v/lung-nodule-mlx)](https://pypi.org/project/lung-nodule-mlx/)
-[![Python](https://img.shields.io/pypi/pyversions/lung-nodule-mlx)](https://pypi.org/project/lung-nodule-mlx/)
+[![PyPI](https://img.shields.io/pypi/v/lung-nodule-mlx?color=555555)](https://pypi.org/project/lung-nodule-mlx/)
+[![Python](https://img.shields.io/pypi/pyversions/lung-nodule-mlx?color=555555)](https://pypi.org/project/lung-nodule-mlx/)
 [![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/lung-nodule-mlx.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/lung-nodule-mlx/blob/v0.3.2/LICENSE)
+[![License](https://img.shields.io/badge/License-Apache_2.0-555555)](https://github.com/MedMLX/lung-nodule-mlx/blob/v0.3.2/LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
-[![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-weights-yellow)](https://huggingface.co/MedMLX/retinanet-lung-nodule-mlx)
+[![Hugging Face](https://img.shields.io/badge/Hugging_Face-weights-555555)](https://huggingface.co/MedMLX/retinanet-lung-nodule-mlx)
 [![MedMLX](https://img.shields.io/badge/MedMLX-runtime-A51C30)](https://github.com/MedMLX/medmlx)
+
+[Model guide](https://medmlx.org/models/lung-nodule-mlx/) · [Weights](https://huggingface.co/MedMLX/retinanet-lung-nodule-mlx) · [Original model](https://github.com/Project-MONAI/model-zoo)
 
 <img src="https://raw.githubusercontent.com/MedMLX/lung-nodule-mlx/main/docs/showcase.png" alt="Chest CT with the top lung nodule detection boxed, and a close-up of the nodule" width="100%">
 
