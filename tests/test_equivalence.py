@@ -251,6 +251,29 @@ def test_multi_slab_convolution_preserves_outputs(stride: tuple[int, int, int]) 
 
 
 @pytest.mark.mlx
+def test_chunked_group_norm_preserves_affine_rounding(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each group has a distinct exact mean and unit variance before affine scaling."""
+    from medmlx_core.runtime import import_mlx
+
+    mx = cast(MlxRuntime, import_mlx())
+    monkeypatch.setattr("lung_nodule_mlx.mlx_model._GROUP_NORM_NATIVE_MAX_BYTES", 0)
+    rng = np.random.default_rng(173)
+    weight = mx.array(rng.standard_normal(256).astype(np.float32))
+    bias = mx.array(rng.standard_normal(256).astype(np.float32))
+    offsets = np.repeat(np.arange(8, dtype=np.float32), 32)
+    signs = np.tile(np.array([-1, 1], dtype=np.float32), 128)
+    values = mx.array(np.tile(offsets + signs, (1, 4, 8, 8, 1)))
+    network = RetinaNet({"head.weight": weight, "head.bias": bias}, mx=mx)
+    observed = network.group_norm_relu(values, "head")
+    scaled = mx.array(signs) * mx.rsqrt(mx.array(1.0 + 1e-5, dtype=mx.float32)) * weight
+    mx.eval(scaled)
+    expected = mx.maximum(scaled + bias, 0)
+    mx.eval(expected)
+    reference = np.broadcast_to(cast(FloatArray, np.asarray(expected)), values.shape)
+    np.testing.assert_array_equal(cast(FloatArray, np.asarray(observed)), reference)
+
+
+@pytest.mark.mlx
 def test_retinanet_fast_precisions_and_nax_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     """``fast-fp32`` and ``fast-fp16`` keep float32 outputs and support NAX fallback."""
     from medmlx_core.runtime import import_mlx

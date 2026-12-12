@@ -35,6 +35,9 @@ class _CompiledOps:
 
     matmul: Callable[[array, array], array]
     matmul_bias: Callable[[array, array, array], array]
+    square_centered: Callable[[array, array], array]
+    normalize: Callable[[array, array, array, array], array]
+    bias_relu: Callable[[array, array], array]
     bn: Callable[[array, array, array, array, array], array]
     bn_relu: Callable[[array, array, array, array, array], array]
     bn_res: Callable[[array, array, array, array, array, array], array]
@@ -47,6 +50,9 @@ def _compiled_ops(mx: MlxRuntime) -> _CompiledOps:
     return _CompiledOps(
         matmul=mx.compile(lambda x, w: x @ w),
         matmul_bias=mx.compile(lambda x, w, b: x @ w + b),
+        square_centered=mx.compile(lambda x, mean: mx.square(x - mean)),
+        normalize=mx.compile(lambda x, shift, scale, w: (x - shift) * scale * w),
+        bias_relu=mx.compile(lambda x, bias: mx.maximum(x + bias, 0)),
         bn=mx.compile(
             lambda x, w, b, rm, rv: (x - rm) * (w * mx.rsqrt(rv + 1e-5)) + b
         ),
@@ -549,7 +555,9 @@ class RetinaNet:
         mx.eval(mean)
         span_vars: list[array] = []
         for s, e in spans:
-            span_var = mx.mean(mx.square(blocks(s, e) - mean[..., None]), axis=-1)
+            centered = self._ops.square_centered(blocks(s, e), mean[..., None])
+            span_var = mx.mean(centered, axis=-1)
+            del centered
             mx.eval(span_var)
             span_vars.append(span_var)
         variance = mx.mean(mx.concatenate(span_vars, axis=-1), axis=-1, keepdims=True)
@@ -557,10 +565,13 @@ class RetinaNet:
         shift = mx.reshape(mean, (n, 1, groups, 1))
         scale = mx.reshape(mx.rsqrt(variance + 1e-5), (n, 1, groups, 1))
         out = mx.zeros(x.shape, dtype=x.dtype)
+        grouped_weight = mx.reshape(weight, (1, 1, groups, size))
         for start, stop in spans:
-            part = (mx.reshape(x[:, start:stop], (n, -1, groups, size)) - shift) * scale
+            # Keep the affine product separate from the bias to preserve FP32 rounding.
+            rows_in = mx.reshape(x[:, start:stop], (n, -1, groups, size))
+            part = self._ops.normalize(rows_in, shift, scale, grouped_weight)
             part = mx.reshape(part, (n, stop - start, height, width, channels))
-            part = mx.maximum(part * weight + bias, 0)
+            part = self._ops.bias_relu(part, bias)
             mx.eval(part)
             # Evaluate before the next chunk so old destination buffers can be donated.
             out[:, start:stop] = part

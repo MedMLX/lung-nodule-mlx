@@ -313,22 +313,23 @@ def predict_maps(
     if len(roi) != 3 or any(r <= 0 or r % d != 0 for r, d in zip(roi, DIVISIBLE, strict=True)):
         raise ValueError(f"roi must be three positive multiples of {DIVISIBLE}, got {roi}")
     divisible = tuple(((n + d - 1) // d) * d for n, d in zip(original, DIVISIBLE, strict=True))
-    padded = np.pad(
-        image, ((0, 0), (0, 0), *((0, n - o) for o, n in zip(original, divisible, strict=True)))
+    windowed = force_windows or math.prod(original) >= math.prod(roi)
+    # Center the divisible extent, including any trailing divisibility padding.
+    # Both zero pads can share one allocation, even for asymmetric margins.
+    shape = (
+        tuple(max(n, r) for n, r in zip(divisible, roi, strict=True)) if windowed else divisible
     )
-    if not force_windows and math.prod(original) < math.prod(roi):
-        return network(padded), divisible
-    # Pad (centered) to at least the roi on every axis; the crop at the end undoes it.
-    shape = tuple(max(n, r) for n, r in zip(divisible, roi, strict=True))
     before = tuple((n - d) // 2 for n, d in zip(shape, divisible, strict=True))
     padded = np.pad(
-        padded,
+        image,
         (
             (0, 0),
             (0, 0),
-            *((b, n - d - b) for b, n, d in zip(before, shape, divisible, strict=True)),
+            *((b, n - o - b) for b, n, o in zip(before, shape, original, strict=True)),
         ),
     )
+    if not windowed:
+        return network(padded), divisible
     starts: list[list[int]] = []
     for n, r in zip(shape, roi, strict=True):
         # 25% overlap; the last window is shifted back so it ends at the volume edge.
@@ -366,6 +367,9 @@ def predict_maps(
                 combined[key][level][(slice(None), slice(None), *region)] += output
                 if key == "classification":
                     counts[level][region] += 1
+                del output
+        # Release all six maps before running the next window's network.
+        del maps
     for key, outputs in combined.items():
         for level, output in enumerate(outputs):
             output /= counts[level]

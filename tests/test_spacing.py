@@ -67,14 +67,16 @@ def test_prepare_image_rejects_damaged_and_non_nifti_files(tmp_path: Path, probl
     """A cut-off .nii.gz and a valid MGH volume are input errors, not decoder errors."""
     if problem == "truncated":
         path = tmp_path / "ct.nii.gz"
+        message = r"NIfTI|voxels cannot be read"
         packed = gzip.compress(SAVED[f"nifti::{CASES[0]}"].tobytes())
         # The header still parses; the voxels end early.
         path.write_bytes(packed[: len(packed) // 2])
     else:
         path = tmp_path / "ct.mgz"
+        message = r"image_path must use a \.nii or \.nii\.gz file"
         volume = nib.MGHImage(SAVED[f"oriented::{CASES[0]}"], SAVED[f"source_affine::{CASES[0]}"])
         cast(_ImageWriter, nib).save(volume, path)
-    with pytest.raises(InvalidInputError, match=r"NIfTI|voxels cannot be read"):
+    with pytest.raises(InvalidInputError, match=message):
         medmlx.prepare_image(path)
 
 
