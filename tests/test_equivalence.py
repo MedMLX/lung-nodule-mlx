@@ -274,6 +274,41 @@ def test_chunked_group_norm_preserves_affine_rounding(monkeypatch: pytest.Monkey
 
 
 @pytest.mark.mlx
+@pytest.mark.parametrize("depth", [3, 4, 16, 32])
+def test_head_group_norm_matches_grouped_fp32_rows(
+    monkeypatch: pytest.MonkeyPatch, depth: int
+) -> None:
+    """Preserve group membership, centering and FP32 row order across batch boundaries."""
+    from math import gcd
+
+    from medmlx_core.runtime import import_mlx
+
+    mx = cast(MlxRuntime, import_mlx())
+    monkeypatch.setattr("lung_nodule_mlx.mlx_model._GROUP_NORM_NATIVE_MAX_BYTES", 0)
+    rng = np.random.default_rng(953)
+    values = mx.array(rng.standard_normal((2, depth, 7, 7, 256), dtype=np.float32))
+    weight = mx.array(rng.standard_normal(256, dtype=np.float32))
+    bias = mx.array(rng.standard_normal(256, dtype=np.float32))
+    network = RetinaNet({"head.weight": weight, "head.bias": bias}, mx=mx)
+    actual = network.group_norm_relu(values, "head")
+
+    block = gcd(depth * 7 * 7 * 32, 1024)
+    grouped = mx.reshape(values, (2, -1, 8, 32))
+    rows = mx.reshape(mx.transpose(grouped, (0, 2, 1, 3)), (2, 8, -1, block))
+    mean = mx.mean(mx.mean(rows, axis=-1), axis=-1, keepdims=True)
+    squares = mx.square(rows - mean[..., None])
+    variance = mx.mean(mx.mean(squares, axis=-1), axis=-1, keepdims=True)
+    normalized = (grouped - mean[:, None]) * mx.rsqrt(variance[:, None] + 1e-5)
+    scaled = mx.reshape(normalized, values.shape) * weight
+    mx.eval(scaled)
+    expected = mx.maximum(scaled + bias, 0)
+    mx.eval(expected)
+    np.testing.assert_array_equal(
+        cast(FloatArray, np.asarray(actual)), cast(FloatArray, np.asarray(expected))
+    )
+
+
+@pytest.mark.mlx
 def test_retinanet_fast_precisions_and_nax_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     """``fast-fp32`` and ``fast-fp16`` keep float32 outputs and support NAX fallback."""
     from medmlx_core.runtime import import_mlx

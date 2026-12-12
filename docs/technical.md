@@ -2,12 +2,11 @@
 
 ## Backbone and head memory
 
-The backbone and the prediction heads bound their temporaries to slabs of the
-convolution output. Batch norm, ReLU and residual adds run as conv epilogues,
-conv1 feeds a streamed MaxPool3d, the FPN top-down add happens per lateral slab,
-and head GroupNorm reduces 1024-sample blocks chunk by chunk. Slab shapes depend
-only on input, weight and stride, so every operation keeps the FP32 contraction
-it had before.
+The backbone and prediction heads process convolution outputs in slabs sized
+by input, weight and stride. Batch norm, ReLU and residual adds run as convolution
+epilogues. MaxPool3d consumes conv1 slabs, and the FPN adds each lateral slab.
+Above 256 MiB, head GroupNorm reads channels directly in blocks of up to 1,024
+values, preserving the FP32 reduction order.
 
 Check on the converted HCC-TACE HCC_063 CT with the released weights, `run`
 with default arguments, against the previous implementation on the same

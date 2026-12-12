@@ -18,7 +18,7 @@ from medmlx_core.group_norm import native_group_norm, native_group_norm_eligible
 from medmlx_core.layout import to_ncdhw, to_ndhwc
 from medmlx_core.nax_conv import PackedWeightCache, nax_available, nax_conv3d, nax_conv3d_beneficial
 from medmlx_core.ops import group_norm_ncdhw
-from medmlx_core.typing import MlxRuntime
+from medmlx_core.typing import MetalKernel, MlxRuntime
 
 from lung_nodule_mlx._typing import FloatArray, Maps, Precision
 
@@ -29,15 +29,46 @@ _GROUP_NORM_NATIVE_MAX_BYTES = 256 * 1024**2
 _SLAB_WORKSPACE_BYTES = 256 * 1024**2
 
 
+_GROUP_MOMENT = r"""
+// Match MLX 0.32.5's FP32 row reduction, reading each group's channels
+// directly from NDHWC instead of transposing the volume for each pass.
+const uint bg = threadgroup_position_in_grid.y;
+const uint block = threadgroup_position_in_grid.x;
+const uint lane = thread_position_in_threadgroup.x;
+const uint blocks = threadgroups_per_grid.x;
+const ulong first = (ulong(bg / 8) * blocks + block) * BLOCK;
+const uint channel = (bg % 8) * WIDTH;
+float total = 0;
+for (uint i = lane * 4; i < BLOCK; i += 4 * THREADS) {
+    for (uint j = 0; j < min(4u, uint(BLOCK) - i); ++j) {
+        const ulong v = first + i + j;
+        float value = x[(v / WIDTH) * (8 * WIDTH) + channel + v % WIDTH];
+        if (VARIANCE) {
+            float diff = value - center[bg];
+            value = diff * diff;
+        }
+        total += value;
+    }
+}
+if (THREADS > 1) total = simd_sum(total);
+if (THREADS > 32) {
+    threadgroup float partials[4];
+    if (thread_index_in_simdgroup == 0) partials[simdgroup_index_in_threadgroup] = total;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    total = simd_sum(lane < 4 ? partials[lane] : 0.0f);
+}
+if (lane == 0) moments[bg * blocks + block] = total * (1.0f / BLOCK);
+"""
+
+
 @dataclass(frozen=True, slots=True)
 class _CompiledOps:
     """Per-runtime compiled static primitives for RetinaNet."""
 
     matmul: Callable[[array, array], array]
     matmul_bias: Callable[[array, array, array], array]
-    square_centered: Callable[[array, array], array]
-    normalize: Callable[[array, array, array, array], array]
-    bias_relu: Callable[[array, array], array]
+    moment: MetalKernel
+    normalize: Callable[[array, array, array, array, array], array]
     bn: Callable[[array, array, array, array, array], array]
     bn_relu: Callable[[array, array, array, array, array], array]
     bn_res: Callable[[array, array, array, array, array, array], array]
@@ -50,9 +81,16 @@ def _compiled_ops(mx: MlxRuntime) -> _CompiledOps:
     return _CompiledOps(
         matmul=mx.compile(lambda x, w: x @ w),
         matmul_bias=mx.compile(lambda x, w, b: x @ w + b),
-        square_centered=mx.compile(lambda x, mean: mx.square(x - mean)),
-        normalize=mx.compile(lambda x, shift, scale, w: (x - shift) * scale * w),
-        bias_relu=mx.compile(lambda x, bias: mx.maximum(x + bias, 0)),
+        moment=mx.fast.metal_kernel(
+            name="retina_group_moment",
+            input_names=["x", "center"],
+            output_names=["moments"],
+            header="#pragma clang fp contract(off)\n",
+            source=_GROUP_MOMENT,
+        ),
+        normalize=mx.compile(
+            lambda x, shift, scale, w, b: mx.maximum((x - shift) * scale * w + b, 0)
+        ),
         bn=mx.compile(
             lambda x, w, b, rm, rv: (x - rm) * (w * mx.rsqrt(rv + 1e-5)) + b
         ),
@@ -260,8 +298,14 @@ class RetinaNet:
         packed = self._packed_cache.get(w_in, layout="ndhwc", mx=mx)
         length, height, width = spatial
         slab = 16
-        # Slab high-resolution grids (> ~800 MB FP32 output) so peak MLX memory stays <= 6 GB.
-        if length <= slab or length * height * width * out_channels <= 200_000_000:
+        # The packed kernel reads neighboring input planes itself. On large FP32
+        # heads, let it emit only the requested output planes. Even the shortest
+        # four-plane tail must have enough work for the same unsplit tap order.
+        packed_head = (
+            bits == 32 and epilogue is None and x.shape[-1] == out_channels == 256
+            and length % 4 == 0 and height * width >= 6144
+        )
+        if length <= slab or length * height * width * out_channels <= 200_000_000 or packed_head:
             x_in = x.astype(mx.float16) if bits == 16 else x
             y = nax_conv3d(x_in, packed, bias, layout="ndhwc", mx=mx)
             if bits == 16:
@@ -514,8 +558,8 @@ class RetinaNet:
 
         Activations up to 256 MiB route to ``medmlx_core.group_norm.native_group_norm``
         (with ``group_norm_ncdhw`` fallback when spatial size is not a multiple of 4)
-        under a single evaluation. Larger head feature maps stay in bounded NDHWC
-        chunks to avoid full-volume layout copies while reducing per-chunk evaluations.
+        under a single evaluation. Larger maps use two ordered passes directly
+        over NDHWC blocks, avoiding both transposes and full-size temporaries.
         """
         mx = self.mx
         weight, bias = self.weights[p + ".weight"], self.weights[p + ".bias"]
@@ -533,49 +577,38 @@ class RetinaNet:
         size = channels // groups
         plane = height * width * size
         block = gcd(depth * plane, 1024)
-        # Chunks start on block boundaries, hold at least 4 blocks and stay near 64 MiB.
-        unit = block // gcd(block, plane)
-        rows = max(-(-4 * block // plane), (64 * 1024**2) // (4 * height * width * channels))
-        rows = -(-rows // unit) * unit
-        spans = [(start, min(start + rows, depth)) for start in range(0, depth, rows)]
-        if len(spans) > 1 and (spans[-1][1] - spans[-1][0]) * plane < 4 * block:
-            spans[-2:] = [(spans[-2][0], depth)]
+        # MLX row reductions use scalar, single-SIMD or four-SIMD accumulation
+        # according to block size. Keep the final reduction in MLX.
+        threads = 1 if block <= 64 else 32 if block <= 512 else 128
+        count = depth * plane // block
 
-        def blocks(start: int, stop: int) -> array:
-            """Samples of rows ``start:stop`` as ``(N, groups, blocks, block)``."""
-            part = mx.reshape(x[:, start:stop], (n, -1, groups, size))
-            return mx.reshape(mx.transpose(part, (0, 2, 1, 3)), (n, groups, -1, block))
+        def moment(center: array | None = None) -> array:
+            (parts,) = self._ops.moment(
+                # The mean pass never reads the second input.
+                inputs=[x, center if center is not None else x],
+                template=[
+                    ("BLOCK", block),
+                    ("THREADS", threads),
+                    ("WIDTH", size),
+                    ("VARIANCE", center is not None),
+                ],
+                grid=(threads * count, n * groups, 1),
+                threadgroup=(threads, 1, 1),
+                output_shapes=[(n, groups, count)],
+                output_dtypes=[mx.float32],
+            )
+            return mx.mean(parts, axis=-1, keepdims=True)
 
-        span_means: list[array] = []
-        for s, e in spans:
-            span_mean = mx.mean(blocks(s, e), axis=-1)
-            mx.eval(span_mean)
-            span_means.append(span_mean)
-        mean = mx.mean(mx.concatenate(span_means, axis=-1), axis=-1, keepdims=True)
-        mx.eval(mean)
-        span_vars: list[array] = []
-        for s, e in spans:
-            centered = self._ops.square_centered(blocks(s, e), mean[..., None])
-            span_var = mx.mean(centered, axis=-1)
-            del centered
-            mx.eval(span_var)
-            span_vars.append(span_var)
-        variance = mx.mean(mx.concatenate(span_vars, axis=-1), axis=-1, keepdims=True)
-        mx.eval(variance)
+        mean = moment()
+        variance = moment(mean)
         shift = mx.reshape(mean, (n, 1, groups, 1))
         scale = mx.reshape(mx.rsqrt(variance + 1e-5), (n, 1, groups, 1))
-        out = mx.zeros(x.shape, dtype=x.dtype)
         grouped_weight = mx.reshape(weight, (1, 1, groups, size))
-        for start, stop in spans:
-            # Keep the affine product separate from the bias to preserve FP32 rounding.
-            rows_in = mx.reshape(x[:, start:stop], (n, -1, groups, size))
-            part = self._ops.normalize(rows_in, shift, scale, grouped_weight)
-            part = mx.reshape(part, (n, stop - start, height, width, channels))
-            part = self._ops.bias_relu(part, bias)
-            mx.eval(part)
-            # Evaluate before the next chunk so old destination buffers can be donated.
-            out[:, start:stop] = part
-            mx.eval(out)
+        grouped_bias = mx.reshape(bias, (1, 1, groups, size))
+        values = mx.reshape(x, (n, -1, groups, size))
+        normalized = self._ops.normalize(values, shift, scale, grouped_weight, grouped_bias)
+        out = mx.reshape(normalized, x.shape)
+        mx.eval(out)
         return out
 
     def head(self, x: array, name: str) -> array:
