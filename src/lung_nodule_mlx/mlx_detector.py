@@ -277,6 +277,16 @@ def _validate_decode_range(
         )
 
 
+def unpad_cells(pad: int, extent: int, stride: int) -> tuple[int, int]:
+    """Cells kept from one axis of a map after removing the centered window padding.
+
+    This is MONAI's ``sliding_window_inference`` crop: ``round(pad / stride)`` and
+    ``round((pad + extent) / stride)`` with Python's round-half-to-even, where ``pad``
+    is the leading padding and ``extent`` the unpadded length, both in voxels.
+    """
+    return round(pad / stride), round((pad + extent) / stride)
+
+
 def predict_maps(
     image: FloatArray,
     network: Callable[[FloatArray], Maps],
@@ -292,7 +302,12 @@ def predict_maps(
     goes through the network in one pass. Otherwise it is centered in a volume at
     least ``roi`` large and covered by windows of size ``roi`` with 25% overlap.
     Window maps are summed with constant weights, divided by the number of
-    windows covering each position, and cropped back to the padded extent.
+    windows covering each position, and cropped back with MONAI's rounded crop of
+    the centered padding. With a pad that is not a multiple of the stride, upstream's
+    crop can keep one cell more or fewer than ``extent / stride``; its anchors then
+    step by the padded extent divided by the kept cells, so a map cell and its anchor
+    drift apart across the axis (by about 23 voxels at the far edge of a 496-voxel
+    axis on the coarsest level). This matches upstream's detections.
 
     Args:
         image: Float32 ``(1, 1, X, Y, Z)`` volume scaled to [0, 1].
@@ -380,17 +395,11 @@ def predict_maps(
                         f"Output spatial shape {output.shape[2:]} must evenly divide shape {shape}"
                     )
                 stride = n // o
-                if d % stride != 0:
+                start_idx, stop_idx = unpad_cells(b, d, stride)
+                if start_idx < 0 or stop_idx <= start_idx or stop_idx > o:
                     raise ValueError(
-                        f"Divisible extent {d} must be divisible by output stride {stride}"
+                        f"Invalid unpad slice [{start_idx}:{stop_idx}] for output extent {o}"
                     )
-                start_idx = b // stride
-                extent = d // stride
-                if start_idx < 0 or extent <= 0 or start_idx + extent > o:
-                    raise ValueError(
-                        f"Invalid unpad slice [{start_idx}:{start_idx + extent}] "
-                        f"for output extent {o}"
-                    )
-                crop_slices.append(slice(start_idx, start_idx + extent))
+                crop_slices.append(slice(start_idx, stop_idx))
             combined[key][level] = output[(slice(None), slice(None), *crop_slices)]
     return combined, divisible

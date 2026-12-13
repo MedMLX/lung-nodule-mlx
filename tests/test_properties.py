@@ -15,14 +15,13 @@ import pytest
 from _fixture_inputs import seeded_weights
 from _nifti_inputs import write_mm_fixture
 from _references import FIXTURES, load
-from hypothesis import HealthCheck, example, given, settings
+from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from medmlx_core.errors import AssetNotReadyError, InvalidInputError
 from medmlx_core.files import publish
 from medmlx_core.typing import MlxRuntime
 
 from lung_nodule_mlx import (
-    DIVISIBLE,
     anchors,
     boxes_to_world,
     decode,
@@ -33,6 +32,7 @@ from lung_nodule_mlx import (
     select_boxes,
 )
 from lung_nodule_mlx._typing import DoubleArray, FloatArray, Maps, NiftiHeader
+from lung_nodule_mlx.mlx_detector import unpad_cells
 from lung_nodule_mlx.spacing import BUNDLE_SPACING, require_bundle_grid, resample_image
 
 REAL_REFERENCES = FIXTURES.parent.parent.parent / "work/real-reference"
@@ -131,61 +131,51 @@ def test_sparse_detections_match_dense_select_boxes(seed: int, grid_xy: int, gri
         np.testing.assert_array_equal(got, want)
 
 
-# --- Banker's-rounding crop fix in predict_maps ---
+# --- MONAI's rounded crop of the centered window padding in predict_maps ---
 
 
 @given(
-    ox=st.integers(1, 48),
-    oy=st.integers(1, 48),
-    oz=st.integers(1, 64),
-    roi_xy=st.sampled_from([16, 32, 64]),
-    roi_z=st.sampled_from([8, 16, 32, 192]),
-    force_windows=st.booleans(),
+    pad=st.integers(0, 63),
+    extent=st.sampled_from([16, 48, 112, 400, 496]),
+    stride=st.sampled_from([2, 4, 8, 16]),
 )
-@example(ox=16, oy=16, oz=56, roi_xy=512, roi_z=192, force_windows=True)
-@example(ox=16, oy=16, oz=8, roi_xy=512, roi_z=192, force_windows=True)
-@settings(max_examples=40, deadline=None)
-def test_predict_maps_unpad_crop_exact_grid_and_stride(
-    ox: int, oy: int, oz: int, roi_xy: int, roi_z: int, force_windows: bool
-) -> None:
-    """Output grids always match padded // stride (never empty or off-by-one from round())."""
-    image = np.full((1, 1, ox, oy, oz), 0.25, dtype=np.float32)
-    roi = (roi_xy, roi_xy, roi_z)
+def test_unpad_cells_match_monai_rounded_crop(pad: int, extent: int, stride: int) -> None:
+    """MONAI crops with round(pad * zoom) and round((pad + size) * zoom), zoom = 1 / stride."""
+    zoom = 1 / stride
+    assert unpad_cells(pad, extent, stride) == (
+        round(pad * zoom),
+        round((pad + extent) * zoom),
+    )
 
-    def mock_net(patch: FloatArray) -> Maps:
+
+def test_predict_maps_crops_each_level_with_monai_cells() -> None:
+    """A 40 x 40 x 20 volume in a 64 x 64 x 32 window keeps MONAI's cells on every level."""
+    roi = (64, 64, 32)
+    image = np.zeros((1, 1, 40, 40, 20), dtype=np.float32)
+
+    def net(patch: FloatArray) -> Maps:
         px, py, pz = patch.shape[2:]
         return {
             "classification": [
-                np.ones(
-                    (1, 3, px // (4 * 2**lvl), py // (4 * 2**lvl), pz // (2 * 2**lvl)),
-                    np.float32,
-                )
-                for lvl in range(3)
+                np.ones((1, 3, px // (4 * 2**lv), py // (4 * 2**lv), pz // (2 * 2**lv)), np.float32)
+                for lv in range(3)
             ],
             "box_regression": [
                 np.zeros(
-                    (1, 18, px // (4 * 2**lvl), py // (4 * 2**lvl), pz // (2 * 2**lvl)),
-                    np.float32,
+                    (1, 18, px // (4 * 2**lv), py // (4 * 2**lv), pz // (2 * 2**lv)), np.float32
                 )
-                for lvl in range(3)
+                for lv in range(3)
             ],
         }
 
-    maps, padded = predict_maps(image, mock_net, roi=roi, force_windows=force_windows)
-    expected_padded = tuple(
-        ((n + d - 1) // d) * d for n, d in zip((ox, oy, oz), DIVISIBLE, strict=True)
-    )
-    assert padded == expected_padded
+    maps, padded = predict_maps(image, net, roi=roi, force_windows=True)
+    assert padded == (48, 48, 24)
     for level in range(3):
-        stride = (4 * (2**level), 4 * (2**level), 2 * (2**level))
-        expected_grid = tuple(p // s for p, s in zip(padded, stride, strict=True))
-        cls_map = maps["classification"][level]
-        reg_map = maps["box_regression"][level]
-        assert cls_map.shape == (1, 3, *expected_grid)
-        assert reg_map.shape == (1, 18, *expected_grid)
-        assert all(n >= 1 for n in expected_grid)
-        assert [a // b for a, b in zip(padded, expected_grid, strict=True)] == list(stride)
-        np.testing.assert_array_equal(cls_map, np.ones_like(cls_map))
+        for axis, (pad, stride) in enumerate(
+            zip((8, 8, 4), (4 * 2**level, 4 * 2**level, 2 * 2**level), strict=True)
+        ):
+            start, stop = round(pad / stride), round((pad + padded[axis]) / stride)
+            assert maps["classification"][level].shape[2 + axis] == stop - start
 
 
 # --- 7a151e0 & a8f86a7 & ab074dc: Spacing grid, NIfTI units, and damaged/non-NIfTI rejection ---

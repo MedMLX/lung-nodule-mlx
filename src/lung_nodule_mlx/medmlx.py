@@ -42,6 +42,10 @@ MODEL = {
     # larger inputs need more.
     "peak_memory_gb": 6.0,
     "summary": "MONAI 3D RetinaNet lung nodule boxes and scores for chest CT (bundle 0.6.10).",
+    "example_arguments": {
+        "image_path": "chest_ct.nii.gz",
+        "output_dir": "lung_nodule_out",
+    },
 }
 
 DETECTIONS = "detections.json"

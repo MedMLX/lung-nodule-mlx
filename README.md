@@ -2,21 +2,21 @@
 
 # RetinaNet
 
-Detect lung nodule candidates in 3D chest CT with MONAI RetinaNet and native MLX.
+Detect lung nodule candidates in 3D chest CT scans with MONAI RetinaNet.
 
-[![PyPI](https://img.shields.io/pypi/v/lung-nodule-mlx?color=555555)](https://pypi.org/project/lung-nodule-mlx/)
-[![Python](https://img.shields.io/pypi/pyversions/lung-nodule-mlx?color=555555)](https://pypi.org/project/lung-nodule-mlx/)
+[![PyPI](https://img.shields.io/pypi/v/lung-nodule-mlx)](https://pypi.org/project/lung-nodule-mlx/)
+[![Python](https://img.shields.io/pypi/pyversions/lung-nodule-mlx)](https://pypi.org/project/lung-nodule-mlx/)
 [![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/lung-nodule-mlx.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
-[![License](https://img.shields.io/badge/License-Apache_2.0-555555)](https://github.com/MedMLX/lung-nodule-mlx/blob/v0.3.2/LICENSE)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/lung-nodule-mlx/blob/v0.3.2/LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
-[![Hugging Face](https://img.shields.io/badge/Hugging_Face-weights-555555)](https://huggingface.co/MedMLX/retinanet-lung-nodule-mlx)
-[![MedMLX](https://img.shields.io/badge/MedMLX-runtime-A51C30)](https://github.com/MedMLX/medmlx)
+[![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-weights-yellow)](https://huggingface.co/MedMLX/retinanet-lung-nodule-mlx)
+[![MedMLX](https://img.shields.io/badge/MedMLX-A51C30)](https://github.com/MedMLX/medmlx)
 
-[Model guide](https://medmlx.org/models/lung-nodule-mlx/) · [Weights](https://huggingface.co/MedMLX/retinanet-lung-nodule-mlx) · [Original model](https://github.com/Project-MONAI/model-zoo)
-
-<img src="https://raw.githubusercontent.com/MedMLX/lung-nodule-mlx/main/docs/showcase.png" alt="Chest CT with the top lung nodule detection boxed, and a close-up of the nodule" width="100%">
+<a href="https://medmlx.org/models/lung-nodule-mlx/"><img src="https://raw.githubusercontent.com/MedMLX/lung-nodule-mlx/main/docs/showcase.png" alt="Chest CT with the top lung nodule detection boxed, and a close-up of the nodule" width="100%"></a>
 
 <sub>Top detection on a [LUNA16](https://zenodo.org/records/3723295) chest CT, CC BY 4.0.</sub>
+
+[Model guide](https://medmlx.org/models/lung-nodule-mlx/) · [Weights](https://huggingface.co/MedMLX/retinanet-lung-nodule-mlx) · [Original model](https://github.com/Project-MONAI/model-zoo)
 
 </div>
 
@@ -58,26 +58,29 @@ downloads them ahead of time. For local weights, pass a folder containing
 | `weights_path` | Optional folder containing `network.safetensors` |
 | `overwrite` | `False` by default; existing outputs are replaced only when `True` |
 | `resample_raw_input` | `True` by default: resamples to the bundle's 0.703125 × 0.703125 × 1.25 mm grid first, so ordinary CT works. `False` requires input already on that grid |
+| `precision` | `source-fp32` by default, the exact FP32 graph. `fast-fp32` runs stride-1 3×3×3 convolutions as M5 NAX split-FP16; `fast-fp16` runs them in native FP16 with FP32 normalization, 1×1 convolutions, heads and box decoding |
 
 | `resample_raw_input` | Preprocessing |
 | :--- | :--- |
 | `True` (default) | Resamples to the bundle grid first |
 | `False` | The bundle's pre-resampled mode: reorients to RAS and scales intensities without resampling. Rejects images whose voxel axes are more than 1e-3 mm from the bundle grid or sheared, the cases where the bundle's resampling would change the image |
 
-DICOM series are not read.
-
 | Output | Content |
 | :--- | :--- |
 | `detections.json` | `medmlx.detections.v1` candidate boxes (`cccwhd`, class 0 `nodule`) in RAS millimeters with their scores |
 | `bundle_detections.json` | The MONAI bundle rows in patient LPS |
 
-- Boxes map through the affine with MONAI's opposite-corner convention, so on oblique
-  affines they differ from a box enclosing all eight corners.
 - `run` returns `{"outputs": {...}, "artifacts": {...}, "details": {...}}`. `artifacts` marks
   `detections.json` as boxes in image world (RAS) space and `bundle_detections.json` as boxes
   in patient (LPS) space; run metadata is in `details`.
 - Invalid inputs raise `InvalidInputError`; missing or mismatched weights raise
   `AssetNotReadyError`.
+
+### Limits
+
+- DICOM series are not read.
+- Boxes map through the affine with MONAI's opposite-corner convention, so on oblique
+  affines they differ from a box enclosing all eight corners.
 
 ### Python API
 
