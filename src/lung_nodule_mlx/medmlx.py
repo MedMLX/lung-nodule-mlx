@@ -38,6 +38,7 @@ MODEL = {
     "label": "Lung nodule CT detection",
     "task": "detection",
     "run": "lung_nodule_mlx.medmlx:run",
+    "input_requirements": [{"images": {"image_path": {"modality": "CT", "units": "HU"}}}],
     # Measured MLX peak (5.93 GB) for a 512x512x281 chest CT resampled to the model grid;
     # larger inputs need more.
     "peak_memory_gb": 6.0,
