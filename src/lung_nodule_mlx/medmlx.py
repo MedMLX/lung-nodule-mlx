@@ -16,7 +16,6 @@ from medmlx_core.errors import InvalidInputError, ModelExecutionError
 from medmlx_core.files import PathLike, input_file, output_targets, publish
 from medmlx_core.outputs import artifact
 from medmlx_core.transforms import orient, scale_intensity_range
-from medmlx_core.typing import MlxRuntime
 from medmlx_core.volumes import read_volume
 from medmlx_core.weights import load_tensors, weights_file, weights_revision
 
@@ -280,7 +279,7 @@ def run(
 
     # Host preparation precedes asset loading so input errors surface before MLX work.
     image, affine = prepare_image(source, resample_raw_input=resample_raw_input)
-    mx = cast(MlxRuntime, import_mlx())
+    mx = import_mlx()
     with _MLX_RUN_LOCK:
         cache_limit = 512 * 1024**2
         previous_cache_limit = mx.set_cache_limit(cache_limit)
@@ -291,11 +290,7 @@ def run(
             mx.reset_peak_memory()
             weights = load_weights(network_file)
             mx.eval(weights)
-            network = (
-                RetinaNet(weights, mx=mx)
-                if precision == "source-fp32"
-                else RetinaNet(weights, mx=mx, precision=precision)
-            )
+            network = RetinaNet(weights, mx=mx, precision=precision)
             maps, shape = predict_maps(image, network)
             peak_memory_bytes = mx.get_peak_memory()
         finally:

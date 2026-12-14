@@ -38,7 +38,7 @@ def mx() -> MlxRuntime:
     """Load the Metal runtime for seeded inference tests."""
     from medmlx_core.runtime import import_mlx
 
-    return cast(MlxRuntime, import_mlx())
+    return import_mlx()
 
 
 @pytest.fixture(scope="module")
@@ -111,7 +111,9 @@ def test_runner_maps_prepared_grid_to_upstream_world_boxes(
     def no_weights(path: Path) -> dict[str, object]:
         return {}
 
-    def no_network(weights: dict[str, object], *, mx: MlxRuntime) -> None:
+    def no_network(
+        weights: dict[str, object], *, mx: MlxRuntime, precision: Precision = "source-fp32"
+    ) -> None:
         pass
 
     def predict(image: FloatArray, network: None) -> tuple[Maps, tuple[int, ...]]:

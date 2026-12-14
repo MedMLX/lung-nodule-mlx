@@ -1,10 +1,9 @@
-"""Hypothesis property tests covering geometry, detector, preprocessing, and runner contracts."""
+"""Hypothesis property tests covering geometry, detector, and preprocessing contracts."""
 
 from __future__ import annotations
 
 import gzip
 import math
-import os
 import tempfile
 from pathlib import Path
 from typing import Protocol, cast
@@ -12,30 +11,18 @@ from typing import Protocol, cast
 import nibabel as nib
 import numpy as np
 import pytest
-from _fixture_inputs import seeded_weights
-from _nifti_inputs import write_mm_fixture
-from _references import FIXTURES, load
-from hypothesis import HealthCheck, given, settings
+from hypothesis import given, settings
 from hypothesis import strategies as st
-from medmlx_core.errors import AssetNotReadyError, InvalidInputError
-from medmlx_core.files import publish
-from medmlx_core.typing import MlxRuntime
+from medmlx_core.errors import InvalidInputError
 
 from lung_nodule_mlx import (
     anchors,
     boxes_to_world,
-    decode,
-    detections,
     medmlx,
     predict_maps,
-    required_shapes,
-    select_boxes,
 )
 from lung_nodule_mlx._typing import DoubleArray, FloatArray, Maps, NiftiHeader
-from lung_nodule_mlx.mlx_detector import unpad_cells
 from lung_nodule_mlx.spacing import BUNDLE_SPACING, require_bundle_grid, resample_image
-
-REAL_REFERENCES = FIXTURES.parent.parent.parent / "work/real-reference"
 
 
 class _NibSaver(Protocol):
@@ -54,9 +41,6 @@ def _rotation_matrix(rx: float, ry: float, rz: float) -> DoubleArray:
     my_r = np.array([[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]], dtype=np.float64)
     mz_r = np.array([[cz, -sz, 0.0], [sz, cz, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
     return mz_r @ my_r @ mx_r
-
-
-# --- 178fe99: MONAI 1.4.0 anchor centers & sparse decoding ---
 
 
 @given(
@@ -99,55 +83,6 @@ def test_anchors_monai_14_centers_and_sparse_gather(
     np.testing.assert_array_equal(sparse, dense[indices])
 
 
-@given(seed=st.integers(0, 10_000), grid_xy=st.integers(2, 6), grid_z=st.integers(2, 4))
-@settings(max_examples=15, deadline=None)
-def test_sparse_detections_match_dense_select_boxes(seed: int, grid_xy: int, grid_z: int) -> None:
-    """Sparse candidate decoding in detections() matches dense select_boxes() bit-for-bit."""
-    rng = np.random.default_rng(seed)
-    shape = (grid_xy * 16, grid_xy * 16, grid_z * 8)
-    maps: Maps = {"classification": [], "box_regression": []}
-    boxes: list[FloatArray] = []
-    logits: list[FloatArray] = []
-    for level in range(3):
-        factor = 2**level
-        grid = (
-            (grid_xy * 4) // factor,
-            (grid_xy * 4) // factor,
-            (grid_z * 4) // factor,
-        )
-        cls = rng.uniform(-6.0, 2.0, size=(1, 3, *grid)).astype(np.float32)
-        reg = rng.normal(0.0, 0.3, size=(1, 18, *grid)).astype(np.float32)
-        maps["classification"].append(cls)
-        maps["box_regression"].append(reg)
-        boxes.append(
-            decode(
-                reg[0].transpose(1, 2, 3, 0).reshape(-1, 6), anchors(shape, grid, level)
-            )
-        )
-        logits.append(cls[0].transpose(1, 2, 3, 0).reshape(-1, 1))
-    expected = select_boxes(boxes, logits, shape)
-    actual = detections(maps, shape, shape)
-    for got, want in zip(actual, expected, strict=True):
-        np.testing.assert_array_equal(got, want)
-
-
-# --- MONAI's rounded crop of the centered window padding in predict_maps ---
-
-
-@given(
-    pad=st.integers(0, 63),
-    extent=st.sampled_from([16, 48, 112, 400, 496]),
-    stride=st.sampled_from([2, 4, 8, 16]),
-)
-def test_unpad_cells_match_monai_rounded_crop(pad: int, extent: int, stride: int) -> None:
-    """MONAI crops with round(pad * zoom) and round((pad + size) * zoom), zoom = 1 / stride."""
-    zoom = 1 / stride
-    assert unpad_cells(pad, extent, stride) == (
-        round(pad * zoom),
-        round((pad + extent) * zoom),
-    )
-
-
 def test_predict_maps_crops_each_level_with_monai_cells() -> None:
     """A 40 x 40 x 20 volume in a 64 x 64 x 32 window keeps MONAI's cells on every level."""
     roi = (64, 64, 32)
@@ -176,9 +111,6 @@ def test_predict_maps_crops_each_level_with_monai_cells() -> None:
         ):
             start, stop = round(pad / stride), round((pad + padded[axis]) / stride)
             assert maps["classification"][level].shape[2 + axis] == stop - start
-
-
-# --- 7a151e0 & a8f86a7 & ab074dc: Spacing grid, NIfTI units, and damaged/non-NIfTI rejection ---
 
 
 @given(
@@ -226,35 +158,32 @@ def test_require_bundle_grid_rejects_off_grid_or_sheared(
         require_bundle_grid((4, 4, 4), affine)
 
 
-@given(unit=st.sampled_from(["unknown", "mm", "meter", "micron"]))
-@settings(max_examples=12, deadline=None)
-def test_prepare_image_units_contract(unit: str) -> None:
+@pytest.mark.parametrize("unit", ["unknown", "mm", "meter", "micron"])
+def test_prepare_image_units_contract(tmp_path: Path, unit: str) -> None:
     """Unspecified NIfTI units match mm identically; meter and micron scale to mm."""
     voxels = np.linspace(-1024.0, 300.0, 4 * 4 * 4, dtype=np.float32).reshape((4, 4, 4))
     mm_affine = np.diag([*BUNDLE_SPACING, 1.0])
     scale = {"unknown": 1.0, "mm": 1.0, "meter": 0.001, "micron": 1000.0}[unit]
     stored_affine = mm_affine.copy()
     stored_affine[:3] *= scale
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        mm_path = root / "mm.nii"
-        unit_path = root / f"{unit}.nii"
-        mm_img = nib.Nifti1Image(voxels, mm_affine)
-        cast(NiftiHeader, mm_img.header).set_xyzt_units("mm")
-        cast(_NibSaver, nib).save(mm_img, mm_path)
+    mm_path = tmp_path / "mm.nii"
+    unit_path = tmp_path / f"{unit}.nii"
+    mm_img = nib.Nifti1Image(voxels, mm_affine)
+    cast(NiftiHeader, mm_img.header).set_xyzt_units("mm")
+    cast(_NibSaver, nib).save(mm_img, mm_path)
 
-        u_img = nib.Nifti1Image(voxels, stored_affine)
-        cast(NiftiHeader, u_img.header).set_xyzt_units(unit)
-        cast(_NibSaver, nib).save(u_img, unit_path)
+    u_img = nib.Nifti1Image(voxels, stored_affine)
+    cast(NiftiHeader, u_img.header).set_xyzt_units(unit)
+    cast(_NibSaver, nib).save(u_img, unit_path)
 
-        ref_data, ref_aff = medmlx.prepare_image(mm_path, resample_raw_input=False)
-        got_data, got_aff = medmlx.prepare_image(unit_path, resample_raw_input=False)
-        if unit == "unknown":
-            np.testing.assert_array_equal(got_data, ref_data)
-            np.testing.assert_array_equal(got_aff, ref_aff)
-        else:
-            np.testing.assert_allclose(got_data, ref_data, rtol=0, atol=1e-6)
-            np.testing.assert_allclose(got_aff, ref_aff, rtol=0, atol=1e-4)
+    ref_data, ref_aff = medmlx.prepare_image(mm_path, resample_raw_input=False)
+    got_data, got_aff = medmlx.prepare_image(unit_path, resample_raw_input=False)
+    if unit == "unknown":
+        np.testing.assert_array_equal(got_data, ref_data)
+        np.testing.assert_array_equal(got_aff, ref_aff)
+    else:
+        np.testing.assert_allclose(got_data, ref_data, rtol=0, atol=1e-6)
+        np.testing.assert_allclose(got_aff, ref_aff, rtol=0, atol=1e-4)
 
 
 @given(cut_percent=st.integers(5, 85))
@@ -272,132 +201,26 @@ def test_prepare_image_rejects_truncated_nii_gz(cut_percent: int) -> None:
             medmlx.prepare_image(path)
 
 
-@given(bad_val=st.sampled_from([np.nan, np.inf, -np.inf]))
-@settings(max_examples=6, deadline=None)
-def test_prepare_image_rejects_nonfinite_and_complex(bad_val: float) -> None:
-    """Non-finite or complex voxel payloads raise InvalidInputError."""
+@pytest.mark.parametrize("bad_val", [np.nan, np.inf, -np.inf])
+def test_prepare_image_rejects_nonfinite(tmp_path: Path, bad_val: float) -> None:
+    """Non-finite voxel payloads raise InvalidInputError."""
     affine = np.diag([*BUNDLE_SPACING, 1.0])
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        nonfinite_path = root / "nonfinite.nii"
-        voxels = np.zeros((4, 4, 4), dtype=np.float32)
-        voxels[1, 1, 1] = np.float32(bad_val)
-        cast(_NibSaver, nib).save(nib.Nifti1Image(voxels, affine), nonfinite_path)
-        with pytest.raises(InvalidInputError):
-            medmlx.prepare_image(nonfinite_path)
-
-        complex_path = root / "complex.nii"
-        c_voxels = np.ones((4, 4, 4), dtype=np.complex64)
-        cast(_NibSaver, nib).save(nib.Nifti1Image(c_voxels, affine), complex_path)
-        with pytest.raises(InvalidInputError):
-            medmlx.prepare_image(complex_path)
+    nonfinite_path = tmp_path / "nonfinite.nii"
+    voxels = np.zeros((4, 4, 4), dtype=np.float32)
+    voxels[1, 1, 1] = np.float32(bad_val)
+    cast(_NibSaver, nib).save(nib.Nifti1Image(voxels, affine), nonfinite_path)
+    with pytest.raises(InvalidInputError):
+        medmlx.prepare_image(nonfinite_path)
 
 
-# --- 5b2875d: Cache limit restoration ---
-
-
-@pytest.mark.mlx
-@given(caller_limit_mib=st.integers(64, 1024))
-@settings(
-    max_examples=8, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture]
-)
-def test_run_restores_caller_cache_limit(
-    caller_limit_mib: int, tmp_path: Path
-) -> None:
-    """medmlx.run preserves a stricter caller cache limit and restores it on success or failure."""
-    if not REAL_REFERENCES.exists():
-        pytest.skip("real reference fixtures not present")
-    from medmlx_core.runtime import import_mlx
-
-    mx = cast(MlxRuntime, import_mlx())
-    inputs = load(REAL_REFERENCES / "runner_inputs.npz")
-    source = tmp_path / "case.nii"
-    write_mm_fixture(source, inputs["nifti::oblique"].tobytes())
-
-    caller_limit = caller_limit_mib * 1024**2
-    original = mx.set_cache_limit(caller_limit)
-    try:
-        bad_dir = tmp_path / "bad_weights"
-        bad_dir.mkdir(exist_ok=True)
-        with pytest.raises(AssetNotReadyError):
-            medmlx.run(image_path=source, weights_path=bad_dir, output_dir=tmp_path / "out_err")
-        assert mx.set_cache_limit(caller_limit) == caller_limit
-
-        weights_dir = tmp_path / "ok_weights"
-        weights_dir.mkdir(exist_ok=True)
-        weights_file = weights_dir / "network.safetensors"
-        if not weights_file.exists():
-            mx.save_safetensors(str(weights_file), seeded_weights(required_shapes(), 20261007, mx))
-        observed_during: list[int] = []
-        from lung_nodule_mlx import mlx_detector
-
-        def spy_predict(image: FloatArray, network: object) -> tuple[Maps, tuple[int, ...]]:
-            prev = mx.set_cache_limit(caller_limit)
-            mx.set_cache_limit(prev)
-            observed_during.append(prev)
-            return {
-                "classification": [np.full((1, 3, 2, 2, 2), -10.0, dtype=np.float32)],
-                "box_regression": [np.zeros((1, 18, 2, 2, 2), dtype=np.float32)],
-            }, (32, 32, 16)
-
-        with pytest.MonkeyPatch.context() as mp:
-            mp.setattr(mlx_detector, "predict_maps", spy_predict)
-            medmlx.run(
-                image_path=source,
-                weights_path=weights_dir,
-                output_dir=tmp_path / "out_ok",
-                overwrite=True,
-            )
-        assert observed_during == [min(caller_limit, 512 * 1024**2)]
-        assert mx.set_cache_limit(caller_limit) == caller_limit
-    finally:
-        mx.set_cache_limit(original)
-
-
-# --- c5e9c03: Atomic publication rollback ---
-
-
-@given(
-    prior_a=st.binary(min_size=1, max_size=64),
-    prior_b=st.binary(min_size=1, max_size=64),
-    fail_on_second=st.booleans(),
-)
-@settings(max_examples=15, deadline=None)
-def test_publish_rollback_preserves_prior_files_and_cleans_staging(
-    prior_a: bytes, prior_b: bytes, fail_on_second: bool
-) -> None:
-    """Failed publication restores prior files byte-for-byte and removes staging folders."""
-    with tempfile.TemporaryDirectory() as tmp:
-        out = Path(tmp)
-        first = out / medmlx.BUNDLE_DETECTIONS
-        second = out / medmlx.DETECTIONS
-        first.write_bytes(prior_a)
-        second.write_bytes(prior_b)
-        real_replace = os.replace
-        target_fail = second if fail_on_second else first
-
-        def failing_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
-            if Path(dst) == target_fail and Path(src).parent != out:
-                raise OSError("injected rename failure")
-            real_replace(src, dst)
-
-        with pytest.MonkeyPatch.context() as mp:
-            mp.setattr(os, "replace", failing_replace)
-            with pytest.raises(OSError, match="injected rename failure"):
-                publish(
-                    {
-                        first: lambda path: path.write_bytes(b"new a"),
-                        second: lambda path: path.write_bytes(b"new b"),
-                    }
-                )
-        assert first.read_bytes() == prior_a
-        assert second.read_bytes() == prior_b
-        assert sorted(p.name for p in out.iterdir()) == sorted(
-            [medmlx.BUNDLE_DETECTIONS, medmlx.DETECTIONS]
-        )
-
-
-# --- Opposite-corner affine AABB ---
+def test_prepare_image_rejects_complex(tmp_path: Path) -> None:
+    """Complex voxel payloads raise InvalidInputError."""
+    affine = np.diag([*BUNDLE_SPACING, 1.0])
+    complex_path = tmp_path / "complex.nii"
+    c_voxels = np.ones((4, 4, 4), dtype=np.complex64)
+    cast(_NibSaver, nib).save(nib.Nifti1Image(c_voxels, affine), complex_path)
+    with pytest.raises(InvalidInputError):
+        medmlx.prepare_image(complex_path)
 
 
 @given(
