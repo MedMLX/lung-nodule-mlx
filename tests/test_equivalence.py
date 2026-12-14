@@ -252,14 +252,14 @@ def test_stem_preserves_fp32_tap_order(height: int, width: int) -> None:
 
 
 @pytest.mark.mlx
-@pytest.mark.parametrize("depth", [1, 5])
-def test_prediction_head_matches_individually_padded_slabs(depth: int) -> None:
+@pytest.mark.parametrize("depth,width", [(1, 64), (5, 64), (1, 96), (5, 96)])
+def test_prediction_head_matches_individually_padded_slabs(depth: int, width: int) -> None:
     """Check the leading, interior and trailing depth taps before normalization."""
     from medmlx_core.runtime import import_mlx
 
     mx = cast(MlxRuntime, import_mlx())
     rng = np.random.default_rng(915)
-    values = mx.array(rng.standard_normal((1, depth, 128, 64, 256), dtype=np.float32))
+    values = mx.array(rng.standard_normal((1, depth, 128, width, 256), dtype=np.float32))
     weight = mx.array(rng.standard_normal((256, 3, 3, 3, 256), dtype=np.float32))
     bias = mx.array(rng.standard_normal(256, dtype=np.float32))
     model = RetinaNet({"head.weight": weight, "head.bias": bias}, mx=mx)

@@ -7,6 +7,7 @@ MONAI's (i, j, k) order; only the channel dimension moves for Metal.
 from __future__ import annotations
 
 import itertools
+import os
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from functools import lru_cache
@@ -99,6 +100,7 @@ if (lane == 0) moments[bg * blocks + block] = total * (1.0f / BLOCK);
 class _CompiledOps:
     """Per-runtime compiled static primitives for RetinaNet."""
 
+    combine: Callable[[array, array, array, array], array]
     matmul: Callable[[array, array], array]
     matmul_bias: Callable[[array, array, array], array]
     stem: MetalKernel
@@ -114,6 +116,7 @@ class _CompiledOps:
 def _compiled_ops(mx: MlxRuntime) -> _CompiledOps:
     """Compile static pointwise and 1x1 matmul blocks once per MLX runtime."""
     return _CompiledOps(
+        combine=mx.compile(lambda a, b, c, bias: ((a + b) + c) + bias),
         matmul=mx.compile(lambda x, w: x @ w),
         matmul_bias=mx.compile(lambda x, w, b: x @ w + b),
         stem=mx.fast.metal_kernel(
@@ -148,6 +151,28 @@ def _compiled_ops(mx: MlxRuntime) -> _CompiledOps:
             )
         ),
     )
+
+
+def _head_convolution(
+    mx: MlxRuntime, weight: array, plane_shape: tuple[int, ...]
+) -> Callable[[array], array]:
+    """Prepare the three depth taps once for a single prediction block."""
+    channels = weight.shape[0]
+    kernels = mx.transpose(weight, (1, 0, 2, 3, 4))
+    kernels = mx.contiguous(mx.reshape(kernels, (3 * channels, 3, 3, channels)))
+    # Only the largest trained grid was qualified against native Winograd.
+    if plane_shape == (128, 96) and not any(
+        key.startswith("MLX_CONV_WINOGRAD") for key in os.environ
+    ):
+        from lung_nodule_mlx._winograd import plane_transforms
+
+        transforms = plane_transforms(mx)
+        filters = transforms.prepare(kernels)
+        mx.eval(filters)
+        return lambda plane: transforms(plane, filters)
+
+    mx.eval(kernels)
+    return lambda plane: mx.conv2d(plane, kernels, padding=1)
 
 
 def required_shapes() -> dict[str, tuple[int, ...]]:
@@ -382,22 +407,20 @@ class RetinaNet:
         """Share each input plane's spatial transform across all three depth taps."""
         mx = self.mx
         channels = weight.shape[0]
-        kernels = mx.transpose(weight, (1, 0, 2, 3, 4))
-        kernels = mx.contiguous(mx.reshape(kernels, (3 * channels, 3, 3, channels)))
-        mx.eval(kernels)
+        convolve = _head_convolution(mx, weight, x.shape[2:4])
         padding = mx.zeros_like(x[0, :1])
-        previous = mx.conv2d(padding, kernels, padding=1)
-        current = mx.conv2d(x[0, :1], kernels, padding=1)
+        previous = convolve(padding)
+        current = convolve(x[0, :1])
         for start in range(x.shape[1]):
             stop = start + 1
             plane = x[0, stop : stop + 1] if stop < x.shape[1] else padding
-            following = mx.conv2d(plane, kernels, padding=1)
+            following = convolve(plane)
             # MLX reduces the three independent convolutions in depth order.
-            y = previous[..., :channels] + current[..., channels : 2 * channels]
-            y = y + following[..., 2 * channels :]
-            if bias is not None:
-                y = y + bias
+            a, b = previous[..., :channels], current[..., channels : 2 * channels]
+            c = following[..., 2 * channels :]
+            y = (a + b) + c if bias is None else self._ops.combine(a, b, c, bias)
             yield start, stop, y[None]
+            del a, b, c
             previous, current = current, following
 
     def _conv_slabs(
