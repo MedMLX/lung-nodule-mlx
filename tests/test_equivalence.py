@@ -225,6 +225,54 @@ def test_oblique_box_interchange() -> None:
 
 
 @pytest.mark.mlx
+@pytest.mark.parametrize("height,width", [(10, 16), (11, 24)])
+def test_stem_preserves_fp32_tap_order(height: int, width: int) -> None:
+    """Match native channel padding, including odd spatial extents and tiny products."""
+    from medmlx_core.runtime import import_mlx
+
+    mx = cast(MlxRuntime, import_mlx())
+    rng = np.random.default_rng(972)
+    x = rng.standard_normal((1, 7, height, width, 1), dtype=np.float32)
+    w = rng.standard_normal((64, 7, 7, 7, 1), dtype=np.float32)
+    x[..., :3, :] *= 1e-30
+    w[0] *= 1e-30
+    w[1] = -0.0
+    # The last active product can underflow to negative zero before padding.
+    x[..., -1, :] = 1e-30
+    w[2] = 0
+    w[2, -1, -1, -1, 0] = -1e-30
+    values, weight = mx.array(x), mx.array(w)
+    model = RetinaNet({"stem.weight": weight}, mx=mx)
+    actual = model.conv(values, "stem", (2, 2, 1))
+    padded = mx.pad(values, [(0, 0), (3, 3), (3, 3), (3, 3), (0, 0)])
+    expected = mx.conv3d(padded, weight, stride=(2, 2, 1))
+    np.testing.assert_array_equal(
+        np.asarray(actual).view(np.uint32), np.asarray(expected).view(np.uint32)
+    )
+
+
+@pytest.mark.mlx
+@pytest.mark.parametrize("depth", [1, 5])
+def test_prediction_head_matches_individually_padded_slabs(depth: int) -> None:
+    """Check the leading, interior and trailing depth taps before normalization."""
+    from medmlx_core.runtime import import_mlx
+
+    mx = cast(MlxRuntime, import_mlx())
+    rng = np.random.default_rng(915)
+    values = mx.array(rng.standard_normal((1, depth, 128, 64, 256), dtype=np.float32))
+    weight = mx.array(rng.standard_normal((256, 3, 3, 3, 256), dtype=np.float32))
+    bias = mx.array(rng.standard_normal(256, dtype=np.float32))
+    model = RetinaNet({"head.weight": weight, "head.bias": bias}, mx=mx)
+    actual = model.conv(values, "head")
+    padded = mx.pad(values, [(0, 0), (1, 1), (1, 1), (1, 1), (0, 0)])
+    for i in range(depth):
+        reference = mx.conv3d(padded[:, i : i + 3], weight) + bias
+        np.testing.assert_array_equal(
+            np.asarray(actual[:, i : i + 1]).view(np.uint32), np.asarray(reference).view(np.uint32)
+        )
+
+
+@pytest.mark.mlx
 @pytest.mark.parametrize("stride", [(1, 1, 1), (2, 1, 2)])
 def test_multi_slab_convolution_preserves_outputs(stride: tuple[int, int, int]) -> None:
     """Keep padding, striding and the short final slab equal under both storage policies."""

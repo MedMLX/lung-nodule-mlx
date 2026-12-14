@@ -18,6 +18,7 @@ from medmlx_core.group_norm import native_group_norm, native_group_norm_eligible
 from medmlx_core.layout import to_ncdhw, to_ndhwc
 from medmlx_core.nax_conv import PackedWeightCache, nax_available, nax_conv3d, nax_conv3d_beneficial
 from medmlx_core.ops import group_norm_ncdhw
+from medmlx_core.runtime import tf32_active
 from medmlx_core.typing import MetalKernel, MlxRuntime
 
 from lung_nodule_mlx._typing import FloatArray, Maps, Precision
@@ -27,6 +28,39 @@ if TYPE_CHECKING:
 
 _GROUP_NORM_NATIVE_MAX_BYTES = 256 * 1024**2
 _SLAB_WORKSPACE_BYTES = 256 * 1024**2
+
+
+_STEM = r"""
+// One input channel. Each lane computes four filters for eight consecutive
+// output voxels, visiting the 7x7x7 taps in the native convolution's order.
+const uint tid = thread_position_in_grid.x;
+const uint row = tid / (2 * OW);
+const uint x = (tid / 16 % (OW / 8)) * 8;
+const uint col = tid % 16;
+const uint d = row / OH, h = row % OH;
+const uint plane = crop_shape[2] * (OW + 6);
+const device float* in = crop + d * 2 * plane + h * 2 * (OW + 6) + x;
+const device float4* filter = reinterpret_cast<const device float4*>(weight) + col;
+float4 acc[8];
+#pragma unroll
+for (short j = 0; j < 8; ++j) acc[j] = 0.0f;
+for (uint z = 0; z < 7; ++z) {
+    for (uint y = 0; y < 7; ++y) {
+        const device float* line = in + z * plane + y * (OW + 6);
+        #pragma unroll
+        for (short k = 0; k < 7; ++k) {
+            float4 w = filter[((z * 7 + y) * 7 + k) * 16];
+            #pragma unroll
+            for (short j = 0; j < 8; ++j)
+                acc[j] = metal::fma(float4(line[k + j]), w, acc[j]);
+        }
+    }
+}
+device float4* dst = reinterpret_cast<device float4*>(out) + (row * OW + x) * 16 + col;
+// Native channel padding adds positive zero after the last active product.
+#pragma unroll
+for (short j = 0; j < 8; ++j) dst[j * 16] = acc[j] + 0.0f;
+"""
 
 
 _GROUP_MOMENT = r"""
@@ -67,6 +101,7 @@ class _CompiledOps:
 
     matmul: Callable[[array, array], array]
     matmul_bias: Callable[[array, array, array], array]
+    stem: MetalKernel
     moment: MetalKernel
     normalize: Callable[[array, array, array, array, array], array]
     bn: Callable[[array, array, array, array, array], array]
@@ -81,6 +116,13 @@ def _compiled_ops(mx: MlxRuntime) -> _CompiledOps:
     return _CompiledOps(
         matmul=mx.compile(lambda x, w: x @ w),
         matmul_bias=mx.compile(lambda x, w, b: x @ w + b),
+        stem=mx.fast.metal_kernel(
+            name="retina_stem",
+            input_names=["crop", "weight"],
+            output_names=["out"],
+            source=_STEM,
+            compile_options={"math_mode": "safe"},
+        ),
         moment=mx.fast.metal_kernel(
             name="retina_group_moment",
             input_names=["x", "center"],
@@ -179,7 +221,7 @@ class RetinaNet:
         ``bounded`` fills one output, releasing each completed slab. ``concatenate``
         retains all slabs until concatenation and can use more memory for less copying.
         Both use identical convolution arithmetic and whole-volume normalization.
-        ``precision`` selects ``source-fp32`` (``mx.conv3d``), ``fast-fp32``
+        ``precision`` selects ``source-fp32`` (FP32 convolutions), ``fast-fp32``
         (M5 NAX split-FP16 for stride-1 3x3x3 convolutions), or ``fast-fp16``
         (M5 NAX native FP16 for stride-1 3x3x3 convolutions with FP32 norms/heads).
         """
@@ -334,6 +376,30 @@ class RetinaNet:
             mx.eval(out)
         return out
 
+    def _head_slabs(
+        self, x: array, weight: array, bias: array | None
+    ) -> Iterator[tuple[int, int, array]]:
+        """Share each input plane's spatial transform across all three depth taps."""
+        mx = self.mx
+        channels = weight.shape[0]
+        kernels = mx.transpose(weight, (1, 0, 2, 3, 4))
+        kernels = mx.contiguous(mx.reshape(kernels, (3 * channels, 3, 3, channels)))
+        mx.eval(kernels)
+        padding = mx.zeros_like(x[0, :1])
+        previous = mx.conv2d(padding, kernels, padding=1)
+        current = mx.conv2d(x[0, :1], kernels, padding=1)
+        for start in range(x.shape[1]):
+            stop = start + 1
+            plane = x[0, stop : stop + 1] if stop < x.shape[1] else padding
+            following = mx.conv2d(plane, kernels, padding=1)
+            # MLX reduces the three independent convolutions in depth order.
+            y = previous[..., :channels] + current[..., channels : 2 * channels]
+            y = y + following[..., 2 * channels :]
+            if bias is not None:
+                y = y + bias
+            yield start, stop, y[None]
+            previous, current = current, following
+
     def _conv_slabs(
         self, x: array, p: str, stride: tuple[int, int, int]
     ) -> Iterator[tuple[int, int, array]]:
@@ -356,6 +422,23 @@ class RetinaNet:
         budget = 256 * 1024**2 // (4 * plane)
         slab = max(1, min(budget // (k**3 * x.shape[-1]), budget // w.shape[0]))
         length = (x.shape[1] + 2 * pad - k) // stride[0] + 1
+        source = (
+            self.precision == "source-fp32" and x.shape[0] == 1
+            and x.dtype == w.dtype == mx.float32
+            and mx.device_info().get("architecture") == "applegpu_g17s" and not tf32_active()
+        )
+        if (
+            source and stride == (1, 1, 1) and slab == 1 and plane >= 8192
+            and w.shape == (256, 3, 3, 3, 256)
+        ):
+            yield from self._head_slabs(x, w, self.weights.get(p + ".bias"))
+            return
+        stem_weight = None
+        if (
+            source and stride == (2, 2, 1) and w.shape == (64, 7, 7, 7, 1)
+            and x.shape[-1] == 1 and x.shape[3] % 8 == 0
+        ):
+            stem_weight = mx.contiguous(mx.transpose(w, (1, 2, 3, 4, 0)))
         for start in range(0, length, slab):
             stop = min(start + slab, length)
             lo, hi = start * stride[0] - pad, (stop - 1) * stride[0] - pad + k
@@ -364,7 +447,16 @@ class RetinaNet:
                 crop,
                 [(0, 0), (max(0, -lo), max(0, hi - x.shape[1])), (pad, pad), (pad, pad), (0, 0)],
             )
-            y = mx.conv3d(crop, w, stride=stride)
+            if stem_weight is not None:
+                height, width = (x.shape[2] + 1) // 2, x.shape[3]
+                y = self._ops.stem(
+                    inputs=[crop, stem_weight], template=[("OH", height), ("OW", width)],
+                    grid=((stop - start) * plane * 2, 1, 1), threadgroup=(128, 1, 1),
+                    output_shapes=[(1, stop - start, height, width, 64)],
+                    output_dtypes=[mx.float32],
+                )[0]
+            else:
+                y = mx.conv3d(crop, w, stride=stride)
             if p + ".bias" in self.weights:
                 y = y + self.weights[p + ".bias"]
             yield start, stop, y
