@@ -143,40 +143,20 @@ def decode(regression: FloatArray, anchor: FloatArray) -> FloatArray:
     return np.asarray(result, dtype=np.float32)
 
 
-def select_boxes(
-    boxes: list[FloatArray], logits: list[FloatArray], shape: tuple[int, ...]
+def _clip_and_nms(
+    boxes: list[FloatArray],
+    scores_per_level: list[FloatArray],
+    shape: tuple[int, ...],
 ) -> tuple[FloatArray, FloatArray, NDArray[np.int64]]:
-    """Score, threshold, per-level top-k, clip and NMS the decoded boxes.
-
-    A candidate needs ``sigmoid(logit) > 0.02`` (strict). Each level keeps its
-    ``min(1000, count)`` best candidates, then boxes thinner than one voxel on any
-    axis after clipping are dropped. Greedy NMS then runs across all levels in
-    descending score order, suppressing boxes with IoU above 0.22 and stopping at
-    300 boxes.
-
-    Args:
-        boxes: Per pyramid level, float32 ``(N_l, 6)`` corner boxes in voxels.
-        logits: Per level, float32 ``(N_l, 1)`` classification logits (one class).
-        shape: Original, unpadded image spatial shape; boxes are clipped to
-            ``[0, shape]`` on each axis.
-
-    Returns:
-        ``(boxes, scores, labels)``: float32 ``(K, 6)`` corner boxes in voxels,
-        float32 ``(K,)`` sigmoid scores in descending order, and int64 ``(K,)``
-        labels (all 0, the single nodule class), with ``K <= 300``.
-    """
+    """Clip per-level top candidates to ``shape``, drop thin boxes, and run greedy NMS."""
     candidates: list[FloatArray] = []
     confidences: list[FloatArray] = []
-    for box, logit in zip(boxes, logits, strict=True):
-        # Torch CPU sigmoid uses float32 arithmetic. Threshold is strictly greater.
-        with np.errstate(over="ignore"):
-            scores = np.float32(1) / (np.float32(1) + np.exp(-logit.reshape(-1)))
-        keep = np.flatnonzero(scores > np.float32(0.02))
-        keep = keep[numpy_topk(scores[keep], min(1000, len(keep)))]
-        clipped = np.clip(box[keep], 0, np.array(shape * 2, dtype=np.float32))
+    bounds = np.array(shape * 2, dtype=np.float32)
+    for box, level_scores in zip(boxes, scores_per_level, strict=True):
+        clipped = np.clip(box, 0, bounds)
         valid = np.all(clipped[:, 3:] >= clipped[:, :3] + 1, axis=1)
         candidates.append(clipped[valid])
-        confidences.append(np.asarray(scores[keep][valid], dtype=np.float32))
+        confidences.append(np.asarray(level_scores[valid], dtype=np.float32))
     all_boxes, all_scores = np.concatenate(candidates), np.concatenate(confidences)
     remaining = np.argsort(-all_scores, kind="stable")
     picked: list[int] = []
@@ -202,6 +182,41 @@ def select_boxes(
     return all_boxes[picked], all_scores[picked], np.zeros(len(picked), dtype=np.int64)
 
 
+def select_boxes(
+    boxes: list[FloatArray], logits: list[FloatArray], shape: tuple[int, ...]
+) -> tuple[FloatArray, FloatArray, NDArray[np.int64]]:
+    """Score, threshold, per-level top-k, clip and NMS the decoded boxes.
+
+    A candidate needs ``sigmoid(logit) > 0.02`` (strict). Each level keeps its
+    ``min(1000, count)`` best candidates, then boxes thinner than one voxel on any
+    axis after clipping are dropped. Greedy NMS then runs across all levels in
+    descending score order, suppressing boxes with IoU above 0.22 and stopping at
+    300 boxes.
+
+    Args:
+        boxes: Per pyramid level, float32 ``(N_l, 6)`` corner boxes in voxels.
+        logits: Per level, float32 ``(N_l, 1)`` classification logits (one class).
+        shape: Original, unpadded image spatial shape; boxes are clipped to
+            ``[0, shape]`` on each axis.
+
+    Returns:
+        ``(boxes, scores, labels)``: float32 ``(K, 6)`` corner boxes in voxels,
+        float32 ``(K,)`` sigmoid scores in descending order, and int64 ``(K,)``
+        labels (all 0, the single nodule class), with ``K <= 300``.
+    """
+    selected_boxes: list[FloatArray] = []
+    selected_scores: list[FloatArray] = []
+    for box, logit in zip(boxes, logits, strict=True):
+        # Torch CPU sigmoid uses float32 arithmetic. Threshold is strictly greater.
+        with np.errstate(over="ignore"):
+            scores = np.float32(1) / (np.float32(1) + np.exp(-logit.reshape(-1)))
+        keep = np.flatnonzero(scores > np.float32(0.02))
+        keep = keep[numpy_topk(scores[keep], min(1000, len(keep)))]
+        selected_boxes.append(box[keep])
+        selected_scores.append(np.asarray(scores[keep], dtype=np.float32))
+    return _clip_and_nms(selected_boxes, selected_scores, shape)
+
+
 def detections(
     maps: Maps, padded_shape: tuple[int, ...], original_shape: tuple[int, ...]
 ) -> tuple[FloatArray, FloatArray, NDArray[np.int64]]:
@@ -217,7 +232,7 @@ def detections(
         voxels of the unpadded image, which shares its origin with the padded one.
     """
     boxes: list[FloatArray] = []
-    logits: list[FloatArray] = []
+    scores_per_level: list[FloatArray] = []
     for level, (cls, reg) in enumerate(
         zip(maps["classification"], maps["box_regression"], strict=True)
     ):
@@ -230,8 +245,8 @@ def detections(
         keep = keep[numpy_topk(scores[keep], min(1000, len(keep)))]
         anchor = anchors(padded_shape, grid, level, indices=keep)
         boxes.append(decode(_gather_regression(reg, grid, keep), anchor))
-        logits.append(level_logits[keep])
-    return select_boxes(boxes, logits, original_shape)
+        scores_per_level.append(np.asarray(scores[keep], dtype=np.float32))
+    return _clip_and_nms(boxes, scores_per_level, original_shape)
 
 
 def _gather_regression(

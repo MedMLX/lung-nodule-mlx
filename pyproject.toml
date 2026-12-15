@@ -82,9 +82,6 @@ constraint-dependencies = ["setuptools>=84.1.0", "filelock>=4.3.0", "Pillow>=13,
 environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
 required-environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
 
-[tool.uv.sources]
-medmlx-core = { git = "https://github.com/MedMLX/medmlx.git", rev = "6e4fb5a563032284780dd5b8d91f5c5cef5c4904", subdirectory = "packages/core" }
-
 [tool.ruff]
 line-length = 100
 target-version = "py313"
@@ -94,8 +91,8 @@ extend-select = ["TID251", "TID252", "ANN401"]
 select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
 
 [tool.pyright]
-include = ["src", "tests"]
-extraPaths = ["src"]
+include = ["scripts", "src", "tests"]
+extraPaths = ["src", "tests"]
 pythonVersion = "3.13"
 typeCheckingMode = "strict"
 enableTypeIgnoreComments = false

@@ -19,8 +19,9 @@ from medmlx_core.group_norm import native_group_norm, native_group_norm_eligible
 from medmlx_core.layout import to_ncdhw, to_ndhwc
 from medmlx_core.nax_conv import PackedWeightCache, nax_available, nax_conv3d, nax_conv3d_beneficial
 from medmlx_core.ops import group_norm_ncdhw
-from medmlx_core.runtime import tf32_active
+from medmlx_core.runtime import apple_gpu_generation, tf32_active
 from medmlx_core.typing import MetalKernel, MlxRuntime
+from medmlx_core.winograd import uses_winograd, winograd_conv2d
 
 from lung_nodule_mlx._typing import FloatArray, Maps, Precision
 
@@ -160,13 +161,13 @@ def _head_convolution(
     channels = weight.shape[0]
     kernels = mx.transpose(weight, (1, 0, 2, 3, 4))
     kernels = mx.contiguous(mx.reshape(kernels, (3 * channels, 3, 3, channels)))
-    # Only the largest trained grid was qualified against native Winograd.
-    if plane_shape == (128, 96) and not any(
-        key.startswith("MLX_CONV_WINOGRAD") for key in os.environ
+    # Use Winograd F(6, 3) whenever MLX conv2d takes its Winograd path.
+    if (
+        len(plane_shape) == 2
+        and uses_winograd(1, int(plane_shape[0]), int(plane_shape[1]), channels, 3 * channels)
+        and not any(key.startswith("MLX_CONV_WINOGRAD") for key in os.environ)
     ):
-        from lung_nodule_mlx._winograd import plane_transforms
-
-        transforms = plane_transforms(mx)
+        transforms = winograd_conv2d(mx)
         filters = transforms.prepare(kernels)
         mx.eval(filters)
         return lambda plane: transforms(plane, filters)
@@ -316,8 +317,8 @@ class RetinaNet:
             )
             if epilogue is not None:
                 part = epilogue(part, start, stop)
-            mx.eval(part)
             if out is None:
+                mx.eval(part)
                 chunks.append(part)
             else:
                 out[:, start:stop] = part
@@ -395,7 +396,6 @@ class RetinaNet:
                 part = part.astype(mx.float32)
             if epilogue is not None:
                 part = epilogue(part, start, stop)
-            mx.eval(part)
             # Evaluate before the next slab so old destination buffers can be donated.
             out[:, start:stop] = part
             mx.eval(out)
@@ -445,10 +445,11 @@ class RetinaNet:
         budget = 256 * 1024**2 // (4 * plane)
         slab = max(1, min(budget // (k**3 * x.shape[-1]), budget // w.shape[0]))
         length = (x.shape[1] + 2 * pad - k) // stride[0] + 1
+        gpu_gen = apple_gpu_generation(mx)
         source = (
             self.precision == "source-fp32" and x.shape[0] == 1
             and x.dtype == w.dtype == mx.float32
-            and mx.device_info().get("architecture") == "applegpu_g17s" and not tf32_active()
+            and gpu_gen is not None and gpu_gen >= 17 and not tf32_active()
         )
         if (
             source and stride == (1, 1, 1) and slab == 1 and plane >= 8192
@@ -528,8 +529,8 @@ class RetinaNet:
         for start, stop, y in itertools.chain((first,), slabs):
             if epilogue is not None:
                 y = epilogue(y, start, stop)
-            mx.eval(y)
             if out is None:
+                mx.eval(y)
                 chunks.append(y)
             else:
                 # Evaluate before the next slab so old destination buffers can be donated.

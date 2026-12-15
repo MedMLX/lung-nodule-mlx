@@ -310,7 +310,7 @@ model predictions and cropped views.
 
 ## Winograd transforms
 
-`_winograd.py` adapts the FP32 plane transforms distributed under the following MIT license.
+`medmlx_core.winograd` provides the FP32 Winograd plane transforms distributed under the following MIT license.
 
 ```
 MIT License

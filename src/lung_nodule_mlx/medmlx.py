@@ -56,7 +56,6 @@ CLASSES = {"0": "nodule"}
 _RAS_LPS_FLIP = (-1.0, -1.0, 1.0)
 
 
-_UNITS_ERROR = "Lung NIfTI spatial units must be mm, meter, micron or unspecified"
 # Overlapping runs must not interleave changes to MLX's process-wide allocator settings.
 _MLX_RUN_LOCK = Lock()
 
@@ -304,8 +303,8 @@ def run(
     world = boxes_to_world(boxes, lps)
     rows = bundle_rows(str(source.resolve()), world, scores)
     record = detection_record(rows, bundle_file.resolve().as_posix())
-    bundle_text = json.dumps(rows, indent=2) + "\n"
-    record_text = json.dumps(record, indent=2, sort_keys=True)
+    bundle_text = json.dumps(rows, indent=2, allow_nan=False) + "\n"
+    record_text = json.dumps(record, indent=2, sort_keys=True, allow_nan=False)
     publish({
         bundle_file: lambda path: path.write_text(bundle_text, encoding="utf-8"),
         detections_file: lambda path: path.write_text(record_text, encoding="utf-8"),
