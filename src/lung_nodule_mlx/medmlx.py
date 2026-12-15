@@ -12,6 +12,7 @@ from threading import Lock
 from typing import TYPE_CHECKING, cast
 
 import numpy as np
+from medmlx_core.declarations import ModelDeclaration
 from medmlx_core.errors import InvalidInputError, ModelExecutionError
 from medmlx_core.files import PathLike, input_file, output_targets, publish
 from medmlx_core.outputs import artifact
@@ -33,7 +34,7 @@ from lung_nodule_mlx._typing import (
 if TYPE_CHECKING:
     from mlx.core import array
 
-MODEL = {
+MODEL: ModelDeclaration = {
     "id": "lung-nodule",
     "label": "Lung nodule CT detection",
     "task": "detection",
