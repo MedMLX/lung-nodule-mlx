@@ -9,7 +9,6 @@ import numpy as np
 import pytest
 from _fixture_inputs import seeded_weights
 from _references import exact, reference
-from medmlx_core.typing import MlxRuntime
 
 from lung_nodule_mlx import (
     RetinaNet,
@@ -30,7 +29,7 @@ def test_retinanet_matches_monai() -> None:
     """Compare seeded Metal RetinaNet head maps with the recorded MONAI graph."""
     from medmlx_core.runtime import import_mlx
 
-    mx = cast(MlxRuntime, import_mlx())
+    mx = import_mlx()
     saved = reference("retinanet")
     weights = seeded_weights(required_shapes(), int(saved["weight_seed"]), mx)
     actual = RetinaNet(weights, mx=mx)(cast(FloatArray, saved["image"]))
@@ -230,7 +229,7 @@ def test_stem_preserves_fp32_tap_order(height: int, width: int) -> None:
     """Match native channel padding, including odd spatial extents and tiny products."""
     from medmlx_core.runtime import import_mlx
 
-    mx = cast(MlxRuntime, import_mlx())
+    mx = import_mlx()
     rng = np.random.default_rng(972)
     x = rng.standard_normal((1, 7, height, width, 1), dtype=np.float32)
     w = rng.standard_normal((64, 7, 7, 7, 1), dtype=np.float32)
@@ -257,7 +256,7 @@ def test_prediction_head_matches_individually_padded_slabs(depth: int, width: in
     """Check the leading, interior and trailing depth taps before normalization."""
     from medmlx_core.runtime import import_mlx
 
-    mx = cast(MlxRuntime, import_mlx())
+    mx = import_mlx()
     rng = np.random.default_rng(915)
     values = mx.array(rng.standard_normal((1, depth, 128, width, 256), dtype=np.float32))
     weight = mx.array(rng.standard_normal((256, 3, 3, 3, 256), dtype=np.float32))
@@ -278,7 +277,7 @@ def test_multi_slab_convolution_preserves_outputs(stride: tuple[int, int, int]) 
     """Keep padding, striding and the short final slab equal under both storage policies."""
     from medmlx_core.runtime import import_mlx
 
-    mx = cast(MlxRuntime, import_mlx())
+    mx = import_mlx()
     rng = np.random.default_rng(563)
     values = mx.array(rng.normal(0, 1, (1, 67, 64, 48, 64)).astype(np.float32))
     weights = {
@@ -303,7 +302,7 @@ def test_chunked_group_norm_preserves_affine_rounding(monkeypatch: pytest.Monkey
     """Each group has a distinct exact mean and unit variance before affine scaling."""
     from medmlx_core.runtime import import_mlx
 
-    mx = cast(MlxRuntime, import_mlx())
+    mx = import_mlx()
     monkeypatch.setattr("lung_nodule_mlx.mlx_model._GROUP_NORM_NATIVE_MAX_BYTES", 0)
     rng = np.random.default_rng(173)
     weight = mx.array(rng.standard_normal(256).astype(np.float32))
@@ -331,7 +330,7 @@ def test_head_group_norm_matches_grouped_fp32_rows(
 
     from medmlx_core.runtime import import_mlx
 
-    mx = cast(MlxRuntime, import_mlx())
+    mx = import_mlx()
     monkeypatch.setattr("lung_nodule_mlx.mlx_model._GROUP_NORM_NATIVE_MAX_BYTES", 0)
     rng = np.random.default_rng(953)
     values = mx.array(rng.standard_normal((2, depth, 7, 7, 256), dtype=np.float32))
@@ -361,7 +360,7 @@ def test_retinanet_fast_precisions_and_nax_fallback(monkeypatch: pytest.MonkeyPa
     """``fast-fp32`` and ``fast-fp16`` keep float32 outputs and support NAX fallback."""
     from medmlx_core.runtime import import_mlx
 
-    mx = cast(MlxRuntime, import_mlx())
+    mx = import_mlx()
     saved = reference("retinanet")
     weights = seeded_weights(required_shapes(), int(saved["weight_seed"]), mx)
     image = cast(FloatArray, saved["image"])
