@@ -323,6 +323,7 @@ class RetinaNet:
             else:
                 out[:, start:stop] = part
                 mx.eval(out)
+                mx.synchronize()
         if out is not None:
             return out
         out = mx.concatenate(chunks, axis=1)
@@ -399,6 +400,7 @@ class RetinaNet:
             # Evaluate before the next slab so old destination buffers can be donated.
             out[:, start:stop] = part
             mx.eval(out)
+            mx.synchronize()
         return out
 
     def _head_slabs(
@@ -536,6 +538,9 @@ class RetinaNet:
                 # Evaluate before the next slab so old destination buffers can be donated.
                 out[:, start:stop] = y
                 mx.eval(out)
+                # Complete the command buffer so its handler releases the old destination:
+                # otherwise the next slice update copies the whole buffer instead of donating it.
+                mx.synchronize()
         if out is not None:
             return out
         out = mx.concatenate(chunks, axis=1) if len(chunks) > 1 else chunks[0]
@@ -599,6 +604,7 @@ class RetinaNet:
             # Evaluate before the next slab so the old buffer can be donated.
             rows[:, start + 1 : stop + 1] = cast("array", plane)
             mx.eval(rows)
+            mx.synchronize()
         count = (length - 1) // 2 + 1
         pooled = mx.maximum(
             mx.maximum(rows[:, 0 : 2 * count : 2], rows[:, 1 : 1 + 2 * count : 2]),

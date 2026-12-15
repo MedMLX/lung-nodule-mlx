@@ -69,7 +69,7 @@ with load_model() as model:
 | `weights_path` | Optional folder containing `network.safetensors` |
 | `overwrite` | `False` by default; existing outputs are replaced only when `True` |
 | `resample_raw_input` | `True` by default: resamples to the bundle's 0.703125 × 0.703125 × 1.25 mm grid first, so ordinary CT works. `False` requires input already on that grid |
-| `precision` | Available in the [development version](https://github.com/MedMLX/lung-nodule-mlx/tree/dev). `source-fp32` (default) uses FP32. For stride-1 3×3×3 convolutions, `fast-fp32` uses split FP16 and `fast-fp16` uses FP16. Normalization, 1×1 convolutions, heads and box decoding stay in FP32. |
+| `precision` | `source-fp32` (default) uses FP32. For stride-1 3×3×3 convolutions, `fast-fp32` uses split FP16 and `fast-fp16` uses FP16. Normalization, 1×1 convolutions, heads and box decoding stay in FP32. |
 
 | `resample_raw_input` | Preprocessing |
 | :--- | :--- |
