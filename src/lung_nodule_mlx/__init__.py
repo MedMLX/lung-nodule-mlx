@@ -2,7 +2,7 @@
 
 from lung_nodule_mlx._typing import Precision
 from lung_nodule_mlx.boxes import boxes_to_world
-from lung_nodule_mlx.medmlx import run
+from lung_nodule_mlx.medmlx import load_model, run
 from lung_nodule_mlx.mlx_detector import (
     DIVISIBLE,
     PATCH,
@@ -29,6 +29,7 @@ __all__ = [
     "boxes_to_world",
     "decode",
     "detections",
+    "load_model",
     "numpy_topk",
     "predict_maps",
     "required_shapes",

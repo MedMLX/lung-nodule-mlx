@@ -98,6 +98,38 @@ def test_run_matches_upstream_runner(tmp_path: Path, weights_file: Path, mx: Mlx
 
 
 @pytest.mark.mlx
+def test_loaded_model_matches_one_shot_runs(tmp_path: Path, weights_file: Path) -> None:
+    """A loaded network reproduces one-shot detections for two CTs, then rejects reuse."""
+    cases = ("oblique", "ras_float")
+    images = [write_volume(tmp_path, case) for case in cases]
+    with medmlx.load_model(weights_path=weights_file.parent) as model:
+        loaded = [
+            model.run(image_path=image, output_dir=tmp_path / f"loaded_{case}")
+            for case, image in zip(cases, images, strict=True)
+        ]
+    with pytest.raises(RuntimeError):
+        model.run(image_path=images[0], output_dir=tmp_path / "closed")
+    for case, image, result in zip(cases, images, loaded, strict=True):
+        single = medmlx.run(
+            image_path=image,
+            weights_path=weights_file.parent,
+            output_dir=tmp_path / f"single_{case}",
+        )
+        paired = [
+            json.loads(Path(item["outputs"]["bundle_detections"]).read_text())
+            for item in (result, single)
+        ]
+        assert paired[0] == paired[1]
+        records = [
+            json.loads(Path(item["outputs"]["detections"]).read_text()) for item in (result, single)
+        ]
+        for record in records:
+            del record["source_output"]
+        assert records[0] == records[1]
+        assert result["details"]["detection_count"] == single["details"]["detection_count"]
+
+
+@pytest.mark.mlx
 def test_runner_maps_prepared_grid_to_upstream_world_boxes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

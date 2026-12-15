@@ -7,6 +7,8 @@ and writes boxes in world millimeters. Its outputs are not a clinical finding.
 from __future__ import annotations
 
 import json
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING, cast
@@ -16,7 +18,9 @@ from medmlx_core.declarations import ModelDeclaration
 from medmlx_core.errors import InvalidInputError, ModelExecutionError
 from medmlx_core.files import PathLike, input_file, output_targets, publish
 from medmlx_core.outputs import artifact
+from medmlx_core.runtime import import_mlx
 from medmlx_core.transforms import orient, scale_intensity_range
+from medmlx_core.typing import MlxRuntime
 from medmlx_core.volumes import read_volume
 from medmlx_core.weights import load_tensors, weights_file, weights_revision
 
@@ -33,11 +37,14 @@ from lung_nodule_mlx._typing import (
 if TYPE_CHECKING:
     from mlx.core import array
 
+    from lung_nodule_mlx.mlx_model import RetinaNet
+
 MODEL: ModelDeclaration = {
     "id": "lung-nodule",
     "label": "Lung nodule CT detection",
     "task": "detection",
     "run": "lung_nodule_mlx.medmlx:run",
+    "cohort": "lung_nodule_mlx.medmlx:load_model",
     "input_requirements": [{"images": {"image_path": {"modality": "CT", "units": "HU"}}}],
     # Measured MLX peak for a 512x512x281 chest CT resampled to the model grid;
     # larger inputs need more.
@@ -211,7 +218,8 @@ def run(
     through FP32 RetinaNet, with 512x512x192 constant-weight sliding windows for
     larger volumes. Up to 300 boxes remain after the score threshold (0.02),
     top-1000 selection per level, and NMS (IoU 0.22). Ties are ordered by
-    original index; this can select different overlapping boxes from MONAI.
+    original index; this can select different overlapping boxes from MONAI. To
+    detect nodules in several CTs with one loaded network, use :func:`load_model`.
 
     Research software; the boxes are model output for review, not a diagnosis.
 
@@ -257,27 +265,127 @@ def run(
         ModelExecutionError: The network produced non-finite head maps.
     """
 
+    source, detections_file, bundle_file = _targets(
+        image_path, output_dir, overwrite, resample_raw_input, precision
+    )
+    network_file = weights_file("lung-nodule", weights_path, "network.safetensors")
+    # Host preparation precedes asset loading so input errors surface before MLX work.
+    image, affine = prepare_image(source, resample_raw_input=resample_raw_input)
+    mx = import_mlx()
+    return _detect(
+        mx, lambda: _build_network(mx, network_file, precision), image, affine, source,
+        detections_file, bundle_file, resample_raw_input=resample_raw_input,
+        precision=precision, revision=weights_revision(network_file.parent),
+    )
+
+
+class LungNoduleModel:
+    """One loaded lung nodule detector reused for serial CT volumes until :meth:`close`.
+
+    Weight admission and network construction happen once, for one ``precision``;
+    each :meth:`run` call then has the one-shot :func:`run` contract for one CT.
+    The model owns only the network: images, head maps and detections belong to
+    each call, and MLX's buffer cache is cleared after each call.
+    ``weights_revision`` is read at loading.
+    """
+
+    def __init__(
+        self, *, weights_path: PathLike | None = None, precision: Precision = "source-fp32"
+    ) -> None:
+        """Admit and load the checkpoint, raising like :func:`run`."""
+        _check_precision(precision)
+        mx = import_mlx()
+        network_file = weights_file("lung-nodule", weights_path, "network.safetensors")
+        self._mx = mx
+        self._precision: Precision = precision
+        self._revision = weights_revision(network_file.parent)
+        with _cache_limited(mx):
+            self._network: RetinaNet | None = _build_network(mx, network_file, precision)
+
+    def run(
+        self,
+        *,
+        image_path: PathLike,
+        output_dir: PathLike,
+        overwrite: bool = False,
+        resample_raw_input: bool = True,
+    ) -> RunResult:
+        """Detect nodules in one CT with the loaded network; see :func:`run`.
+
+        Raises:
+            RuntimeError: The model is closed.
+        """
+        network = self._network
+        if network is None:
+            raise RuntimeError("Lung nodule model is closed")
+        try:
+            source, detections_file, bundle_file = _targets(
+                image_path, output_dir, overwrite, resample_raw_input, self._precision
+            )
+            image, affine = prepare_image(source, resample_raw_input=resample_raw_input)
+            return _detect(
+                self._mx, lambda: network, image, affine, source, detections_file, bundle_file,
+                resample_raw_input=resample_raw_input, precision=self._precision,
+                revision=self._revision,
+            )
+        finally:
+            # Return this case's freed buffers so the next case starts from the
+            # resident weights alone, as a one-shot run in a new process would.
+            self._mx.clear_cache()
+
+    def close(self) -> None:
+        """Release the network; later :meth:`run` calls raise ``RuntimeError``."""
+        self._network = None
+        self._mx.clear_cache()
+
+    def __enter__(self) -> LungNoduleModel:
+        """Return this model for a ``with`` block that closes it on exit."""
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        """Close the model."""
+        self.close()
+
+
+def load_model(
+    *, weights_path: PathLike | None = None, precision: Precision = "source-fp32"
+) -> LungNoduleModel:
+    """Load the lung nodule detector once to scan several CTs, or for a MedMLX cohort.
+
+    ``weights_path`` and ``precision`` have their meaning in :func:`run`. Close the
+    returned model, or use it as a context manager, to release it.
+    """
+    return LungNoduleModel(weights_path=weights_path, precision=precision)
+
+
+def _check_precision(precision: str) -> None:
+    """Reject an unknown precision."""
+    if precision not in {"source-fp32", "fast-fp32", "fast-fp16"}:
+        raise InvalidInputError(f"Unknown lung nodule precision {precision!r}")
+
+
+def _targets(
+    image_path: PathLike,
+    output_dir: PathLike,
+    overwrite: bool,
+    resample_raw_input: bool,
+    precision: str,
+) -> tuple[Path, Path, Path]:
+    """Return the CT, detections and bundle paths after the preflight checks."""
     source = input_file("image_path", image_path)
     if not isinstance(cast(object, resample_raw_input), bool):
         raise InvalidInputError("resample_raw_input must be true or false")
-    if precision not in {"source-fp32", "fast-fp32", "fast-fp16"}:
-        raise InvalidInputError(f"Unknown lung nodule precision {precision!r}")
+    _check_precision(precision)
     targets = output_targets(
         output_dir, {"detections": DETECTIONS, "bundle_detections": BUNDLE_DETECTIONS},
         overwrite=overwrite, inputs=[source],
     )
-    detections_file, bundle_file = targets["detections"], targets["bundle_detections"]
-    network_file = weights_file("lung-nodule", weights_path, "network.safetensors")
+    return source, targets["detections"], targets["bundle_detections"]
 
-    from medmlx_core.runtime import import_mlx
 
-    from lung_nodule_mlx.boxes import boxes_to_world
-    from lung_nodule_mlx.mlx_detector import detections, predict_maps
-    from lung_nodule_mlx.mlx_model import RetinaNet
-
-    # Host preparation precedes asset loading so input errors surface before MLX work.
-    image, affine = prepare_image(source, resample_raw_input=resample_raw_input)
-    mx = import_mlx()
+@contextmanager
+def _cache_limited(mx: MlxRuntime) -> Generator[None]:
+    """Hold the run lock with MLX's cache limit capped at 512 MiB, restoring the caller's."""
     with _MLX_RUN_LOCK:
         cache_limit = 512 * 1024**2
         previous_cache_limit = mx.set_cache_limit(cache_limit)
@@ -285,14 +393,42 @@ def run(
             if previous_cache_limit < cache_limit:
                 # Keep a caller's stricter limit instead of raising it for the run.
                 mx.set_cache_limit(previous_cache_limit)
-            mx.reset_peak_memory()
-            weights = load_weights(network_file)
-            mx.eval(weights)
-            network = RetinaNet(weights, mx=mx, precision=precision)
-            maps, shape = predict_maps(image, network)
-            peak_memory_bytes = mx.get_peak_memory()
+            yield
         finally:
             mx.set_cache_limit(previous_cache_limit)
+
+
+def _build_network(mx: MlxRuntime, network_file: Path, precision: Precision) -> RetinaNet:
+    """Load the checkpoint, materialize its tensors and build the detector graph."""
+    from lung_nodule_mlx.mlx_model import RetinaNet
+
+    weights = load_weights(network_file)
+    mx.eval(weights)
+    return RetinaNet(weights, mx=mx, precision=precision)
+
+
+def _detect(
+    mx: MlxRuntime,
+    build: Callable[[], RetinaNet],
+    image: FloatArray,
+    affine: DoubleArray,
+    source: Path,
+    detections_file: Path,
+    bundle_file: Path,
+    *,
+    resample_raw_input: bool,
+    precision: Precision,
+    revision: str | None,
+) -> RunResult:
+    """Run the detector on one prepared CT, then write and describe its detection files."""
+    from lung_nodule_mlx.boxes import boxes_to_world
+    from lung_nodule_mlx.mlx_detector import detections, predict_maps
+
+    with _cache_limited(mx):
+        mx.reset_peak_memory()
+        network = build()
+        maps, shape = predict_maps(image, network)
+        peak_memory_bytes = mx.get_peak_memory()
     if any(not np.isfinite(a).all() for values in maps.values() for a in values):
         raise ModelExecutionError("Non-finite lung detector head maps")
     boxes, scores, _ = detections(maps, shape, image.shape[2:])
@@ -318,7 +454,7 @@ def run(
             "bundle_detections": artifact(kind="detection_set", coordinate_space="patient"),
         },
         "details": {
-            "weights_revision": weights_revision(network_file.parent),
+            "weights_revision": revision,
             "detection_count": len(boxes),
             "max_score": float(scores.max()) if len(scores) else None,
             "coordinate_convention": "nifti_ras",
