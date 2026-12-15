@@ -12,6 +12,7 @@ from threading import Lock
 from typing import TYPE_CHECKING, cast
 
 import numpy as np
+from medmlx_core.declarations import ModelDeclaration
 from medmlx_core.errors import InvalidInputError, ModelExecutionError
 from medmlx_core.files import PathLike, input_file, output_targets, publish
 from medmlx_core.outputs import artifact
@@ -32,15 +33,15 @@ from lung_nodule_mlx._typing import (
 if TYPE_CHECKING:
     from mlx.core import array
 
-MODEL = {
+MODEL: ModelDeclaration = {
     "id": "lung-nodule",
     "label": "Lung nodule CT detection",
     "task": "detection",
     "run": "lung_nodule_mlx.medmlx:run",
     "input_requirements": [{"images": {"image_path": {"modality": "CT", "units": "HU"}}}],
-    # Measured MLX peak (5.93 GB) for a 512x512x281 chest CT resampled to the model grid;
+    # Measured MLX peak for a 512x512x281 chest CT resampled to the model grid;
     # larger inputs need more.
-    "peak_memory_gb": 6.0,
+    "peak_memory_gb": 5.93,
     "summary": "MONAI 3D RetinaNet lung nodule boxes and scores for chest CT (bundle 0.6.10).",
     "example_arguments": {
         "image_path": "chest_ct.nii.gz",
@@ -218,9 +219,7 @@ def run(
         image_path: Chest CT volume in Hounsfield units (NIfTI), with mm, meter
             or micron spatial units; unspecified units are taken as mm.
         weights_path: Optional model folder containing ``network.safetensors``. Omit
-            to download ``MedMLX/retinanet-lung-nodule-mlx`` automatically. The native weights were
-            originally published at ``MedMLX/retinanet-lung-nodule-mlx`` revision
-            ``d2d635fbac34254f14192ac348a05d275a949317``.
+            to download ``MedMLX/retinanet-lung-nodule-mlx`` automatically.
         output_dir: Directory for the outputs; created if missing.
         overwrite: Replace existing outputs (default ``False``); must be a bool.
             Outputs may not alias each other or the input. New outputs
