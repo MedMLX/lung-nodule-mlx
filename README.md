@@ -120,7 +120,7 @@ world_ras = boxes_to_world(boxes, affine)
 Follow the [MedMLX MCP setup guide](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md) to run `lung-nodule` from an MCP client. Weights download on first use.
 
 ```sh
-uv tool install --python 3.13 "medmlx[vision,mcp]"
+uv tool install --python 3.13 "medmlx[all,mcp]"
 medmlx describe lung-nodule
 ```
 
