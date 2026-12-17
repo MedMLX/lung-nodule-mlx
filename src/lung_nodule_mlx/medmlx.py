@@ -7,14 +7,15 @@ and writes boxes in world millimeters. Its outputs are not a clinical finding.
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Generator
+import math
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING, cast
 
 import numpy as np
-from medmlx_core.declarations import ModelDeclaration
+from medmlx_core.declarations import EstimateImage, ModelDeclaration
 from medmlx_core.errors import InvalidInputError, ModelExecutionError
 from medmlx_core.files import PathLike, input_file, output_targets, publish
 from medmlx_core.outputs import artifact
@@ -44,6 +45,8 @@ MODEL: ModelDeclaration = {
     "label": "Lung nodule CT detection",
     "task": "detection",
     "run": "lung_nodule_mlx.medmlx:run",
+    "validate_arguments": "lung_nodule_mlx.medmlx:validate_arguments",
+    "estimate_peak_bytes": "lung_nodule_mlx.medmlx:estimate_peak_bytes",
     "cohort": "lung_nodule_mlx.medmlx:load_model",
     "input_requirements": [{"images": {"image_path": {"modality": "CT", "units": "HU"}}}],
     # Measured MLX peak for a 512x512x281 chest CT resampled to the model grid;
@@ -62,6 +65,68 @@ BUNDLE_ID = "lung_nodule_ct_detection"
 BUNDLE_VERSION = "0.6.10"
 CLASSES = {"0": "nodule"}
 _RAS_LPS_FLIP = (-1.0, -1.0, 1.0)
+_PRECISIONS = ("source-fp32", "fast-fp32", "fast-fp16")
+_BUNDLE_SPACING_MM = (0.703125, 0.703125, 1.25)
+_PAD_MULTIPLES = (16, 16, 8)
+# Padded voxel count for the measured 512x512x281 chest CT on the bundle grid (512x512x288).
+_REF_PADDED_VOXELS = 512 * 512 * 288
+
+
+def estimate_peak_bytes(
+    *,
+    arguments: Mapping[str, object],
+    images: Sequence[EstimateImage],
+    device: Mapping[str, object] | None = None,
+    reference_peak_bytes: int | None = None,
+) -> int | None:
+    """Estimate RetinaNet MLX peak bytes from the resampled, padded 3D grid."""
+    if (
+        type(reference_peak_bytes) is not int
+        or reference_peak_bytes <= 0
+        or len(images) != 1
+        or arguments.get("weights_path") is not None
+    ):
+        return None
+    precision = arguments.get("precision", "source-fp32")
+    if precision not in _PRECISIONS:
+        return None
+    resample = arguments.get("resample_raw_input", True)
+    if type(resample) is not bool:
+        return None
+    shape = images[0]["shape"]
+    if len(shape) != 3 or not all(type(n) is int and 0 < n < 2**31 for n in shape):
+        return None
+    if resample:
+        spacing = images[0]["spacing_mm"]
+        if not spacing or len(spacing) != 3:
+            return None
+        extent = [n * mm for n, mm in zip(shape, spacing, strict=True)]
+        if not all(math.isfinite(x) and 0 < x < 2**31 for x in extent):
+            return None
+        grid = [
+            max(1, math.ceil(mm / target))
+            for mm, target in zip(extent, _BUNDLE_SPACING_MM, strict=True)
+        ]
+    else:
+        grid = shape
+    padded = [
+        math.ceil(size / mult) * mult
+        for size, mult in zip(grid, _PAD_MULTIPLES, strict=True)
+    ]
+    # Keep the measured 512x512x281 peak as a floor; 512x512x192 sliding windows bound
+    # per-window activations while padded input and head-map buffers grow with volume.
+    extra = max(0, math.prod(padded) - _REF_PADDED_VOXELS)
+    return reference_peak_bytes + 4 * 2 * extra
+
+
+def validate_arguments(
+    *,
+    resample_raw_input: bool = True,
+    precision: Precision = "source-fp32",
+    **_: object,
+) -> None:
+    """Validate lung nodule options without reading files or loading MLX."""
+    _validate_options(resample_raw_input, precision)
 
 
 # Overlapping runs must not interleave changes to MLX's process-wide allocator settings.
@@ -360,8 +425,15 @@ def load_model(
 
 def _check_precision(precision: str) -> None:
     """Reject an unknown precision."""
-    if precision not in {"source-fp32", "fast-fp32", "fast-fp16"}:
+    if precision not in _PRECISIONS:
         raise InvalidInputError(f"Unknown lung nodule precision {precision!r}")
+
+
+def _validate_options(resample_raw_input: bool, precision: str) -> None:
+    """Validate pure lung nodule runner options."""
+    if not isinstance(cast(object, resample_raw_input), bool):
+        raise InvalidInputError("resample_raw_input must be true or false")
+    _check_precision(precision)
 
 
 def _targets(
@@ -373,9 +445,7 @@ def _targets(
 ) -> tuple[Path, Path, Path]:
     """Return the CT, detections and bundle paths after the preflight checks."""
     source = input_file("image_path", image_path)
-    if not isinstance(cast(object, resample_raw_input), bool):
-        raise InvalidInputError("resample_raw_input must be true or false")
-    _check_precision(precision)
+    _validate_options(resample_raw_input, precision)
     targets = output_targets(
         output_dir, {"detections": DETECTIONS, "bundle_detections": BUNDLE_DETECTIONS},
         overwrite=overwrite, inputs=[source],
