@@ -15,7 +15,7 @@ from threading import Lock
 from typing import TYPE_CHECKING, cast
 
 import numpy as np
-from medmlx_core.declarations import EstimateImage, ModelDeclaration
+from medmlx_core.declarations import EstimateImage, ModelDeclaration, physical_extent_mm
 from medmlx_core.errors import InvalidInputError, ModelExecutionError
 from medmlx_core.files import PathLike, input_file, output_targets, publish
 from medmlx_core.outputs import artifact
@@ -97,11 +97,8 @@ def estimate_peak_bytes(
     if len(shape) != 3 or not all(type(n) is int and 0 < n < 2**31 for n in shape):
         return None
     if resample:
-        spacing = images[0]["spacing_mm"]
-        if not spacing or len(spacing) != 3:
-            return None
-        extent = [n * mm for n, mm in zip(shape, spacing, strict=True)]
-        if not all(math.isfinite(x) and 0 < x < 2**31 for x in extent):
+        extent = physical_extent_mm(images[0])
+        if extent is None:
             return None
         grid = [
             max(1, math.ceil(mm / target))
