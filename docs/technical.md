@@ -23,9 +23,11 @@ How it works:
   each lateral slab.
 - **Head GroupNorm:** above 256 MiB, it reads channels directly in blocks of up
   to 1,024 values, preserving the FP32 reduction order.
-- **Free cache:** the runner limits the MLX free cache to 512 MiB during
-  inference, keeps a lower limit the caller already set, and restores the
-  caller's limit when inference finishes or raises an error.
+- **Free cache:** during inference the runner limits the MLX free cache to
+  `MEDMLX_MLX_CACHE_LIMIT_MB` MiB (`off` leaves the limit alone) or, by default,
+  medmlx-core's host-aware `recommended_cache_limit_bytes()` (512 MiB to 2 GiB
+  by unified memory). It keeps a lower limit the caller already set and
+  restores the caller's limit when inference finishes or raises an error.
 
 ### Precision modes on Apple M5 GPUs
 
