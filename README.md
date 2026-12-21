@@ -16,7 +16,7 @@ Detect lung nodule candidates in 3D chest CT scans with MONAI RetinaNet.
 
 <sub>Top detection on a [LUNA16](https://zenodo.org/records/3723295) chest CT, CC BY 4.0.</sub>
 
-[Model guide](https://medmlx.org/models/lung-nodule-mlx/) · [Weights](https://huggingface.co/MedMLX/retinanet-lung-nodule-mlx) · [Original model](https://github.com/Project-MONAI/model-zoo)
+[Model guide](https://medmlx.org/models/lung-nodule-mlx/) · [Get started with MedMLX](https://medmlx.org/get-started/) · [Weights](https://huggingface.co/MedMLX/retinanet-lung-nodule-mlx) · [Original model](https://github.com/Project-MONAI/model-zoo)
 
 </div>
 
