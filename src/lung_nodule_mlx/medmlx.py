@@ -8,9 +8,7 @@ from __future__ import annotations
 
 import json
 import math
-import os
-from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING, cast
@@ -20,7 +18,7 @@ from medmlx_core.declarations import EstimateImage, ModelDeclaration, physical_e
 from medmlx_core.errors import InvalidInputError, ModelExecutionError
 from medmlx_core.files import PathLike, input_file, output_targets, publish
 from medmlx_core.outputs import artifact
-from medmlx_core.runtime import CACHE_LIMIT_VARIABLE, import_mlx, recommended_cache_limit_bytes
+from medmlx_core.runtime import bounded_cache_limit, import_mlx
 from medmlx_core.transforms import orient, scale_intensity_range
 from medmlx_core.typing import MlxRuntime
 from medmlx_core.volumes import read_volume
@@ -362,7 +360,7 @@ class LungNoduleModel:
         self._mx = mx
         self._precision: Precision = precision
         self._revision = weights_revision(network_file.parent)
-        with _cache_limited(mx):
+        with _MLX_RUN_LOCK, bounded_cache_limit(mx):
             self._network: RetinaNet | None = _build_network(mx, network_file, precision)
 
     def run(
@@ -451,49 +449,6 @@ def _targets(
     return source, targets["detections"], targets["bundle_detections"]
 
 
-def _cache_limit_bytes() -> int | None:
-    """Return the run's cache cap in bytes, or None when the environment turns it off.
-
-    The 512 MiB it replaces had no recorded measurement, so the default is the
-    host-aware ``recommended_cache_limit_bytes()``.
-    """
-    raw = os.environ.get(CACHE_LIMIT_VARIABLE)
-    if raw is None or not raw.strip():
-        return recommended_cache_limit_bytes()
-    text = raw.strip().casefold()
-    if text in {"off", "unlimited", "none"}:
-        return None
-    if not (text.isascii() and text.isdigit()):
-        raise InvalidInputError(
-            f"{CACHE_LIMIT_VARIABLE} must be a non-negative integer (MiB) or "
-            f"'unlimited'; got {raw!r}"
-        )
-    return int(text) << 20
-
-
-@contextmanager
-def _cache_limited(mx: MlxRuntime) -> Generator[None]:
-    """Hold the run lock with MLX's cache limit capped, restoring the caller's.
-
-    The cap is ``MEDMLX_MLX_CACHE_LIMIT_MB`` when set (``off``/``unlimited``/``none``
-    leaves the current limit), else ``recommended_cache_limit_bytes()``. A stricter
-    caller limit is kept.
-    """
-    cache_limit = _cache_limit_bytes()
-    with _MLX_RUN_LOCK:
-        if cache_limit is None:
-            yield
-            return
-        previous_cache_limit = mx.set_cache_limit(cache_limit)
-        try:
-            if previous_cache_limit < cache_limit:
-                # Keep a caller's stricter limit instead of raising it for the run.
-                mx.set_cache_limit(previous_cache_limit)
-            yield
-        finally:
-            mx.set_cache_limit(previous_cache_limit)
-
-
 def _build_network(mx: MlxRuntime, network_file: Path, precision: Precision) -> RetinaNet:
     """Load the checkpoint, materialize its tensors and build the detector graph."""
     from lung_nodule_mlx.mlx_model import RetinaNet
@@ -520,7 +475,7 @@ def _detect(
     from lung_nodule_mlx.boxes import boxes_to_world
     from lung_nodule_mlx.mlx_detector import detections, predict_maps
 
-    with _cache_limited(mx):
+    with _MLX_RUN_LOCK, bounded_cache_limit(mx):
         mx.reset_peak_memory()
         network = build()
         maps, shape = predict_maps(image, network)
