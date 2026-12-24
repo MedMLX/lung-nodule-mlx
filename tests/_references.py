@@ -12,7 +12,11 @@ FIXTURES = Path(__file__).with_name("fixtures") / "darwin-arm64"
 
 
 def load(path: Path) -> dict[str, HostArray]:
-    """Load a recorded upstream archive."""
+    """Load a recorded upstream archive, or name the commands that make it."""
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"{path} is missing. Record it with the scripts/record_*.py commands in tests/README.md"
+        )
     with np.load(path, allow_pickle=False) as saved:
         return dict(saved)
 
