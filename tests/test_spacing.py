@@ -10,15 +10,12 @@ import nibabel as nib
 import numpy as np
 import pytest
 from _nifti_inputs import write_mm_fixture
-from _references import FIXTURES
+from _references import FIXTURES, load
 from medmlx_core.errors import InvalidInputError
 
 from lung_nodule_mlx import boxes_to_world, medmlx, resample_image
 
-with np.load(
-    FIXTURES.parent.parent.parent / "work/real-reference/spacing.npz", allow_pickle=False
-) as recording:
-    SAVED = dict(recording)
+SAVED = load(FIXTURES.parent.parent.parent / "work/real-reference/spacing.npz")
 CASES = [str(name) for name in SAVED["cases"]]
 
 
