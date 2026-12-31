@@ -30,6 +30,9 @@ Detect lung nodule candidates in 3D chest CT scans with MONAI RetinaNet.
 
 ## Install
 
+Use Python 3.13 or 3.14 on an Apple Silicon Mac with Metal. In a fresh project folder,
+create a virtual environment with [uv](https://docs.astral.sh/uv/getting-started/installation/).
+
 ```bash
 uv venv --python 3.13
 source .venv/bin/activate
@@ -119,9 +122,19 @@ world_ras = boxes_to_world(boxes, affine)
 
 Follow the [MedMLX MCP setup guide](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md) to run `lung-nodule` from an MCP client. Weights download on first use.
 
+For the CLI and MCP server, install the `vision` group in an isolated tool
+environment. Skip the install if you already have `medmlx[all,mcp]`.
+
 ```sh
-uv tool install --python 3.13 "medmlx[all,mcp]"
+uv tool install --python 3.13 "medmlx[vision,mcp]>=0.17.0"
+medmlx doctor lung-nodule
 medmlx describe lung-nodule
+```
+
+The boxes in `outputs/cli-nodules/detections.json` use RAS millimeters. The MONAI export uses LPS millimeters.
+
+```sh
+medmlx run lung-nodule image_path=ct.nii.gz output_dir=outputs/cli-nodules
 ```
 
 ## License
