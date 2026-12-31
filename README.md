@@ -78,8 +78,8 @@ with load_model() as model:
 
 | Output | Content |
 | :--- | :--- |
-| `detections.json` | `medmlx.detections.v1` candidate boxes (`cccwhd`, class 0 `nodule`) in RAS millimeters with their scores |
-| `bundle_detections.json` | The MONAI bundle rows in patient LPS |
+| `detections.json` | `medmlx.detections.v1` boxes in RAS millimeters. Each `cccwhd` box gives `(center_x, center_y, center_z, width, height, depth)` with a separate score for class 0 (`nodule`). |
+| `bundle_detections.json` | MONAI rows in patient LPS millimeters. To convert centers to RAS, negate x and y. Box sizes stay the same. |
 
 - `run` returns `{"outputs": {...}, "artifacts": {...}, "details": {...}}`. `artifacts` marks
   `detections.json` as boxes in image world (RAS) space and `bundle_detections.json` as boxes
