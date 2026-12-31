@@ -182,6 +182,15 @@ def _clip_and_nms(
     return all_boxes[picked], all_scores[picked], np.zeros(len(picked), dtype=np.int64)
 
 
+def _top_candidates(logits: FloatArray) -> tuple[NDArray[np.int64], FloatArray]:
+    """Apply the bundle's strict sigmoid threshold and top-k limit per pyramid level."""
+    with np.errstate(over="ignore"):
+        scores = np.float32(1) / (np.float32(1) + np.exp(-logits.reshape(-1)))
+    keep = np.flatnonzero(scores > np.float32(0.02)).astype(np.int64, copy=False)
+    keep = keep[numpy_topk(scores[keep], min(1000, len(keep)))]
+    return keep, np.asarray(scores[keep], dtype=np.float32)
+
+
 def select_boxes(
     boxes: list[FloatArray], logits: list[FloatArray], shape: tuple[int, ...]
 ) -> tuple[FloatArray, FloatArray, NDArray[np.int64]]:
@@ -207,13 +216,9 @@ def select_boxes(
     selected_boxes: list[FloatArray] = []
     selected_scores: list[FloatArray] = []
     for box, logit in zip(boxes, logits, strict=True):
-        # Torch CPU sigmoid uses float32 arithmetic. Threshold is strictly greater.
-        with np.errstate(over="ignore"):
-            scores = np.float32(1) / (np.float32(1) + np.exp(-logit.reshape(-1)))
-        keep = np.flatnonzero(scores > np.float32(0.02))
-        keep = keep[numpy_topk(scores[keep], min(1000, len(keep)))]
+        keep, scores = _top_candidates(logit)
         selected_boxes.append(box[keep])
-        selected_scores.append(np.asarray(scores[keep], dtype=np.float32))
+        selected_scores.append(scores)
     return _clip_and_nms(selected_boxes, selected_scores, shape)
 
 
@@ -238,14 +243,10 @@ def detections(
     ):
         grid = tuple(cls.shape[2:])
         _validate_decode_range(reg, padded_shape, grid, level)
-        level_logits = cls[0].transpose(1, 2, 3, 0).reshape(-1, 1)
-        with np.errstate(over="ignore"):
-            scores = np.float32(1) / (np.float32(1) + np.exp(-level_logits[:, 0]))
-        keep = np.flatnonzero(scores > np.float32(0.02)).astype(np.int64)
-        keep = keep[numpy_topk(scores[keep], min(1000, len(keep)))]
+        keep, scores = _top_candidates(cls[0].transpose(1, 2, 3, 0))
         anchor = anchors(padded_shape, grid, level, indices=keep)
         boxes.append(decode(_gather_regression(reg, grid, keep), anchor))
-        scores_per_level.append(np.asarray(scores[keep], dtype=np.float32))
+        scores_per_level.append(scores)
     return _clip_and_nms(boxes, scores_per_level, original_shape)
 
 

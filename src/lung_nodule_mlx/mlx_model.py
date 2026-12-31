@@ -125,7 +125,6 @@ def _compiled_ops(mx: MlxRuntime) -> _CompiledOps:
             input_names=["crop", "weight"],
             output_names=["out"],
             source=_STEM,
-            compile_options={"math_mode": "safe"},
         ),
         moment=mx.fast.metal_kernel(
             name="retina_group_moment",

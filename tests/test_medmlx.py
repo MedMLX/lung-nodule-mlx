@@ -181,7 +181,8 @@ def test_runner_maps_prepared_grid_to_upstream_world_boxes(
 
 @pytest.mark.parametrize(
     "problem",
-    ["missing_image", "non_bool_resample", "bad_precision", "existing_output", "dangling_output"],
+    ["missing_image", "corrupt_image", "non_bool_resample", "bad_precision",
+     "existing_output", "dangling_output"],
 )
 def test_run_rejects_bad_arguments_before_downloading_weights(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, problem: str
@@ -197,6 +198,8 @@ def test_run_rejects_bad_arguments_before_downloading_weights(
     precision: Precision = "source-fp32"
     if problem == "missing_image":
         image = tmp_path / "absent.nii"
+    elif problem == "corrupt_image":
+        image.write_bytes(b"invalid NIfTI")
     elif problem == "non_bool_resample":
         resample = cast(bool, 1)
     elif problem == "bad_precision":

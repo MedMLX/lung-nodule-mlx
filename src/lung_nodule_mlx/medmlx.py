@@ -322,7 +322,7 @@ def run(
             ``resample_raw_input=False``, ``overwrite`` or ``resample_raw_input``
             is not a bool, ``output_dir`` is not a directory, outputs exist and
             ``overwrite`` is false, or an output aliases an input or another output.
-            All but the image contents are checked before weights are downloaded.
+            The runner checks the image and options before downloading weights.
         AssetNotReadyError: The weights are missing, unreadable, or do not match
             the released graph.
         ModelExecutionError: The network produced non-finite head maps.
@@ -331,9 +331,8 @@ def run(
     source, detections_file, bundle_file = _targets(
         image_path, output_dir, overwrite, resample_raw_input, precision
     )
-    network_file = weights_file("lung-nodule", weights_path, "network.safetensors")
-    # Host preparation precedes asset loading so input errors surface before MLX work.
     image, affine = prepare_image(source, resample_raw_input=resample_raw_input)
+    network_file = weights_file("lung-nodule", weights_path, "network.safetensors")
     mx = import_mlx()
     return _detect(
         mx, lambda: _build_network(mx, network_file, precision), image, affine, source,

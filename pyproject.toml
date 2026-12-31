@@ -71,9 +71,6 @@ dev = [
 [tool.hatch.build.targets.wheel]
 packages = ["src/lung_nodule_mlx"]
 
-[tool.hatch.build.targets.wheel.force-include]
-"THIRD_PARTY_NOTICES.md" = "lung_nodule_mlx/NOTICE"
-
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "--strict-config --strict-markers"

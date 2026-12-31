@@ -12,6 +12,7 @@ import pytest
 from _nifti_inputs import write_mm_fixture
 from _references import FIXTURES, load
 from medmlx_core.errors import InvalidInputError
+from numpy.typing import NDArray
 
 from lung_nodule_mlx import boxes_to_world, medmlx, resample_image
 
@@ -19,23 +20,37 @@ SAVED = load(FIXTURES.parent.parent.parent / "work/real-reference/spacing.npz")
 CASES = [str(name) for name in SAVED["cases"]]
 
 
-class _ImageWriter(Protocol):
-    """The part of ``nibabel.save`` used here, with a complete signature."""
+def _recorded[T: np.generic](key: str, dtype: type[T]) -> NDArray[T]:
+    """Check the stored precision without rounding the reference to the expected dtype."""
+    data = SAVED[key]
+    assert data.dtype == np.dtype(dtype), key
+    return cast(NDArray[T], data)
 
-    def save(self, img: object, filename: Path) -> None: ...
+
+class _ImageWriter(Protocol):
+    """NiBabel accepts a NumPy volume and voxel-to-world affine for MGH images."""
+
+    def MGHImage(
+        self, dataobj: NDArray[np.float32], affine: NDArray[np.float64],
+    ) -> nib.MGHImage: ...
+
+    def save(self, img: nib.MGHImage, filename: Path) -> None: ...
 
 
 @pytest.mark.parametrize("case", CASES)
 def test_spacing_matches_monai(case: str) -> None:
     """Compare image resampling and affine with the recorded MONAI spacing."""
-    actual, affine = resample_image(SAVED[f"oriented::{case}"], SAVED[f"source_affine::{case}"])
-    expected = SAVED[f"sampled::{case}"]
+    actual, affine = resample_image(
+        _recorded(f"oriented::{case}", np.float32),
+        _recorded(f"source_affine::{case}", np.float64),
+    )
+    expected = _recorded(f"sampled::{case}", np.float32)
     assert actual.dtype == expected.dtype == np.float32
     assert actual.shape == expected.shape
     # Float64 grid normalization and CPU BLAS round differently before FP32 output.
     np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-4)
     assert affine.dtype == np.float64
-    np.testing.assert_allclose(affine, SAVED[f"affine::{case}"], rtol=0, atol=1e-12)
+    np.testing.assert_allclose(affine, _recorded(f"affine::{case}", np.float64), rtol=0, atol=1e-12)
 
 
 # MONAI Spacingd leaves these unchanged, so the unresampled mode must accept them.
@@ -54,9 +69,10 @@ def test_prepare_image_matches_monai(tmp_path: Path, case: str, resample: bool) 
         return
     actual, affine = medmlx.prepare_image(path, resample_raw_input=resample)
     assert actual.dtype == np.float32 and actual.flags.c_contiguous
-    assert actual.shape == SAVED[f"prepared::{case}"].shape
-    np.testing.assert_allclose(actual, SAVED[f"prepared::{case}"], rtol=0, atol=1.2e-7)
-    np.testing.assert_allclose(affine, SAVED[f"affine::{case}"], rtol=0, atol=1e-12)
+    expected = _recorded(f"prepared::{case}", np.float32)
+    assert actual.shape == expected.shape
+    np.testing.assert_allclose(actual, expected, rtol=0, atol=1.2e-7)
+    np.testing.assert_allclose(affine, _recorded(f"affine::{case}", np.float64), rtol=0, atol=1e-12)
 
 
 @pytest.mark.parametrize("problem", ["truncated", "mgh"])
@@ -71,8 +87,12 @@ def test_prepare_image_rejects_damaged_and_non_nifti_files(tmp_path: Path, probl
     else:
         path = tmp_path / "ct.mgz"
         message = r"image_path must use a \.nii or \.nii\.gz file"
-        volume = nib.MGHImage(SAVED[f"oriented::{CASES[0]}"], SAVED[f"source_affine::{CASES[0]}"])
-        cast(_ImageWriter, nib).save(volume, path)
+        writer = cast(_ImageWriter, nib)
+        volume = writer.MGHImage(
+            _recorded(f"oriented::{CASES[0]}", np.float32),
+            _recorded(f"source_affine::{CASES[0]}", np.float64),
+        )
+        writer.save(volume, path)
     with pytest.raises(InvalidInputError, match=message):
         medmlx.prepare_image(path)
 
@@ -83,15 +103,17 @@ def test_unspecified_units_are_millimetres_as_in_monai(tmp_path: Path, case: str
     path = tmp_path / f"{case}.nii"
     write_mm_fixture(path, SAVED[f"nifti::{case}"].tobytes(), units="unknown")
     actual, affine = medmlx.prepare_image(path, resample_raw_input=False)
-    np.testing.assert_allclose(actual, SAVED[f"prepared::{case}"], rtol=0, atol=1.2e-7)
-    np.testing.assert_allclose(affine, SAVED[f"affine::{case}"], rtol=0, atol=1e-12)
+    expected = _recorded(f"prepared::{case}", np.float32)
+    np.testing.assert_allclose(actual, expected, rtol=0, atol=1.2e-7)
+    np.testing.assert_allclose(affine, _recorded(f"affine::{case}", np.float64), rtol=0, atol=1e-12)
 
 
 @pytest.mark.parametrize("case", CASES)
 def test_world_boxes_match_monai(case: str) -> None:
     """Compare LPS world boxes, including empty results, with MONAI."""
-    affine = SAVED[f"affine::{case}"].copy()
+    affine = _recorded(f"affine::{case}", np.float64).copy()
     affine[:2] *= -1
-    actual = boxes_to_world(SAVED[f"clipped::{case}"], affine)
-    assert actual.dtype == SAVED[f"world_lps::{case}"].dtype == np.float32
-    np.testing.assert_allclose(actual, SAVED[f"world_lps::{case}"], rtol=0, atol=8e-6)
+    actual = boxes_to_world(_recorded(f"clipped::{case}", np.float32), affine)
+    expected = _recorded(f"world_lps::{case}", np.float32)
+    assert actual.dtype == np.float32
+    np.testing.assert_allclose(actual, expected, rtol=0, atol=8e-6)
