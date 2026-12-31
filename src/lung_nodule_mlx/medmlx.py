@@ -17,7 +17,9 @@ import numpy as np
 from medmlx_core.declarations import EstimateImage, ModelDeclaration, physical_extent_mm
 from medmlx_core.errors import InvalidInputError, ModelExecutionError
 from medmlx_core.files import PathLike, input_file, output_targets, publish
+from medmlx_core.loaded_model import LoadedModel
 from medmlx_core.outputs import artifact
+from medmlx_core.precision_tiers import parse_precision
 from medmlx_core.runtime import bounded_cache_limit, import_mlx
 from medmlx_core.transforms import orient, scale_intensity_range
 from medmlx_core.typing import MlxRuntime
@@ -64,7 +66,7 @@ BUNDLE_ID = "lung_nodule_ct_detection"
 BUNDLE_VERSION = "0.6.10"
 CLASSES = {"0": "nodule"}
 _RAS_LPS_FLIP = (-1.0, -1.0, 1.0)
-_PRECISIONS = ("source-fp32", "fast-fp32", "fast-fp16")
+_PRECISIONS: tuple[Precision, ...] = ("source-fp32", "fast-fp32", "fast-fp16")
 _BUNDLE_SPACING_MM = (0.703125, 0.703125, 1.25)
 _PAD_MULTIPLES = (16, 16, 8)
 # Padded voxel count for the measured 512x512x281 chest CT on the bundle grid (512x512x288).
@@ -340,7 +342,7 @@ def run(
     )
 
 
-class LungNoduleModel:
+class LungNoduleModel(LoadedModel["RetinaNet"]):
     """One loaded lung nodule detector reused for serial CT volumes until :meth:`close`.
 
     Weight admission and network construction happen once, for one ``precision``;
@@ -350,18 +352,20 @@ class LungNoduleModel:
     ``weights_revision`` is read at loading.
     """
 
+    label = "Lung nodule model"
+
     def __init__(
         self, *, weights_path: PathLike | None = None, precision: Precision = "source-fp32"
     ) -> None:
         """Admit and load the checkpoint, raising like :func:`run`."""
-        _check_precision(precision)
+        parse_precision(precision, _PRECISIONS)
         mx = import_mlx()
         network_file = weights_file("lung-nodule", weights_path, "network.safetensors")
-        self._mx = mx
         self._precision: Precision = precision
         self._revision = weights_revision(network_file.parent)
         with _MLX_RUN_LOCK, bounded_cache_limit(mx):
-            self._network: RetinaNet | None = _build_network(mx, network_file, precision)
+            network = _build_network(mx, network_file, precision)
+        super().__init__(network, mx)
 
     def run(
         self,
@@ -376,9 +380,7 @@ class LungNoduleModel:
         Raises:
             RuntimeError: The model is closed.
         """
-        network = self._network
-        if network is None:
-            raise RuntimeError("Lung nodule model is closed")
+        network = self.network
         try:
             source, detections_file, bundle_file = _targets(
                 image_path, output_dir, overwrite, resample_raw_input, self._precision
@@ -394,19 +396,6 @@ class LungNoduleModel:
             # resident weights alone, as a one-shot run in a new process would.
             self._mx.clear_cache()
 
-    def close(self) -> None:
-        """Release the network; later :meth:`run` calls raise ``RuntimeError``."""
-        self._network = None
-        self._mx.clear_cache()
-
-    def __enter__(self) -> LungNoduleModel:
-        """Return this model for a ``with`` block that closes it on exit."""
-        return self
-
-    def __exit__(self, *args: object) -> None:
-        """Close the model."""
-        self.close()
-
 
 def load_model(
     *, weights_path: PathLike | None = None, precision: Precision = "source-fp32"
@@ -419,17 +408,11 @@ def load_model(
     return LungNoduleModel(weights_path=weights_path, precision=precision)
 
 
-def _check_precision(precision: str) -> None:
-    """Reject an unknown precision."""
-    if precision not in _PRECISIONS:
-        raise InvalidInputError(f"Unknown lung nodule precision {precision!r}")
-
-
 def _validate_options(resample_raw_input: bool, precision: str) -> None:
     """Validate pure lung nodule runner options."""
     if not isinstance(cast(object, resample_raw_input), bool):
         raise InvalidInputError("resample_raw_input must be true or false")
-    _check_precision(precision)
+    parse_precision(precision, _PRECISIONS)
 
 
 def _targets(
