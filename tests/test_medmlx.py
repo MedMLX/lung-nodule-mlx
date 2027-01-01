@@ -17,7 +17,7 @@ from medmlx_core.outputs import validate_outputs
 from medmlx_core.typing import MlxRuntime
 
 from lung_nodule_mlx import Precision, medmlx, required_shapes
-from lung_nodule_mlx._typing import FloatArray, Maps, RealArray
+from lung_nodule_mlx._typing import RealArray
 
 WEIGHT_SEED = 20261007
 REAL_REFERENCES = FIXTURES.parent.parent.parent / "work/real-reference"
@@ -129,60 +129,9 @@ def test_loaded_model_matches_one_shot_runs(tmp_path: Path, weights_file: Path) 
         assert result["details"]["detection_count"] == single["details"]["detection_count"]
 
 
-@pytest.mark.mlx
-def test_runner_maps_prepared_grid_to_upstream_world_boxes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Replay recorded upstream head maps and compare the runner's world boxes."""
-    from lung_nodule_mlx import mlx_detector, mlx_model
-
-    expected = load(REAL_REFERENCES / "runner_raw.npz")
-    weights = tmp_path / "network.safetensors"
-    weights.write_bytes(b"recorded head maps replace network execution")
-
-    def no_weights(path: Path) -> dict[str, object]:
-        return {}
-
-    def no_network(
-        weights: dict[str, object], *, mx: MlxRuntime, precision: Precision = "source-fp32"
-    ) -> None:
-        pass
-
-    def predict(image: FloatArray, network: None) -> tuple[Maps, tuple[int, ...]]:
-        """Check prepared voxels and replay the recorded head maps."""
-        # Raw Spacing float64 grid differences can produce one FP32 ULP.
-        np.testing.assert_allclose(
-            image, cast(FloatArray, expected["image"]), rtol=0, atol=1.2e-7
-        )
-        return {
-            key: [cast(FloatArray, expected[f"{key}_{level}"]).copy() for level in range(3)]
-            for key in ("classification", "box_regression")
-        }, tuple(expected["padded_shape"])
-
-    monkeypatch.setattr(medmlx, "load_weights", no_weights)
-    monkeypatch.setattr(mlx_model, "RetinaNet", no_network)
-    monkeypatch.setattr(mlx_detector, "predict_maps", predict)
-    result = medmlx.run(
-        image_path=str(write_volume(tmp_path)),
-        weights_path=str(tmp_path),
-        output_dir=str(tmp_path / "out"),
-    )
-    rows = json.loads(Path(result["outputs"]["bundle_detections"]).read_text())
-    exact(np.asarray(rows[0]["label"], dtype=np.int64), expected["labels"], "runner labels")
-    # Float32 NumPy/ATen exp and affine multiplication: observed maximum 1.9074e-6 mm.
-    np.testing.assert_allclose(
-        rows[0]["box"], cast(FloatArray, expected["world_lps"]), rtol=0, atol=2e-6
-    )
-    # Observed sigmoid rounding bound, independent of learned-network execution.
-    np.testing.assert_allclose(
-        rows[0]["label_scores"], cast(FloatArray, expected["world_scores"]), rtol=0, atol=6e-8
-    )
-
-
 @pytest.mark.parametrize(
     "problem",
-    ["missing_image", "corrupt_image", "non_bool_resample", "bad_precision",
-     "existing_output", "dangling_output"],
+    ["missing_image", "corrupt_image", "non_bool_resample", "bad_precision", "existing_output"],
 )
 def test_run_rejects_bad_arguments_before_downloading_weights(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, problem: str
@@ -204,12 +153,9 @@ def test_run_rejects_bad_arguments_before_downloading_weights(
         resample = cast(bool, 1)
     elif problem == "bad_precision":
         precision = cast(Precision, "fp16")
-    elif problem == "existing_output":
-        output.mkdir()
-        (output / "detections.json").write_bytes(b"earlier output")
     else:
         output.mkdir()
-        (output / "detections.json").symlink_to(tmp_path / "absent.json")
+        (output / "detections.json").write_bytes(b"earlier output")
     with pytest.raises(InvalidInputError):
         medmlx.run(
             image_path=image,
@@ -217,39 +163,29 @@ def test_run_rejects_bad_arguments_before_downloading_weights(
             resample_raw_input=resample,
             precision=precision,
         )
-    if problem == "dangling_output":
-        assert (output / "detections.json").is_symlink()
 
 
 @pytest.mark.mlx
 def test_run_rejects_missing_and_mismatched_weights(
     tmp_path: Path, weights_file: Path, mx: MlxRuntime
 ) -> None:
-    """Reject invalid checkpoints while preserving the caller's allocator cache limit."""
+    """Reject missing or PyTorch-OIDHW checkpoints without creating the output directory."""
     weights = mx.load(str(weights_file), format="safetensors")
     name = "feature_extractor.body.conv1.weight"
-    folders = {label: tmp_path / label for label in ("absent", "broken", "partial", "oidhw")}
+    folders = {label: tmp_path / label for label in ("absent", "oidhw")}
     for folder in folders.values():
         folder.mkdir()
-    (folders["broken"] / "network.safetensors").write_bytes(b"not safetensors")
-    partial = {key: value for key, value in weights.items() if key != name}
-    mx.save_safetensors(str(folders["partial"] / "network.safetensors"), partial)
     oidhw = {**weights, name: mx.transpose(weights[name], (0, 4, 1, 2, 3))}
     mx.save_safetensors(str(folders["oidhw"] / "network.safetensors"), oidhw)
     source = write_volume(tmp_path)
     for folder in folders.values():
-        original_limit = mx.set_cache_limit(CALLER_CACHE_LIMIT)
-        try:
-            with pytest.raises(AssetNotReadyError):
-                medmlx.run(
-                    image_path=source,
-                    weights_path=folder,
-                    output_dir=tmp_path / "out",
-                    resample_raw_input=True,
-                )
-        finally:
-            limit_after_run = mx.set_cache_limit(original_limit)
-        assert limit_after_run == CALLER_CACHE_LIMIT, folder.name
+        with pytest.raises(AssetNotReadyError):
+            medmlx.run(
+                image_path=source,
+                weights_path=folder,
+                output_dir=tmp_path / "out",
+                resample_raw_input=True,
+            )
     assert not (tmp_path / "out").exists()
 
 

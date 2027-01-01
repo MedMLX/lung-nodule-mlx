@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Literal, NotRequired, Protocol, TypedDict
+from typing import Literal, NotRequired, TypedDict
 
 import numpy as np
 from medmlx_core.outputs import RunResult as _RunResult
@@ -13,17 +13,6 @@ type DoubleArray = NDArray[np.float64]
 type RealArray = NDArray[np.bool_ | np.integer | np.floating]
 type Maps = dict[str, list[FloatArray]]
 type Precision = Literal["source-fp32", "fast-fp32", "fast-fp16"]
-
-
-class NiftiHeader(Protocol):
-    binaryblock: bytes
-
-    def get_xyzt_units(self) -> tuple[str, str]:
-        """Return the spatial and temporal units stored in the header."""
-        ...
-    def set_xyzt_units(self, xyz: str | int | None = None, t: str | int | None = None) -> None:
-        """Set the spatial and temporal unit codes in the header."""
-        ...
 
 
 class BundleRow(TypedDict):

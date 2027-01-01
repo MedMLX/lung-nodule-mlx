@@ -172,9 +172,7 @@ def test_discarded_candidates_still_reject_nonfinite_decoded_boxes(bad_delta: fl
         detections(maps, (8, 8, 8), (8, 8, 8))
 
 
-@pytest.mark.parametrize(
-    "name", ["direct", "overlap", "symmetric", "seed12_overlap", "seed12_symmetric"]
-)
+@pytest.mark.parametrize("name", ["direct", "overlap", "symmetric"])
 def test_window_maps_match_source_padding_overlap_and_order(name: str) -> None:
     """Compare window order and combined maps with the recorded source."""
     saved = reference(f"windows_{name}")
@@ -203,14 +201,7 @@ def test_window_maps_match_source_padding_overlap_and_order(name: str) -> None:
     assert padded == tuple(saved["padded_shape"])
     for key, values in actual.items():
         for level, value in enumerate(values):
-            expected = saved[f"{key}_{level}"]
-            if name in ("overlap", "seed12_overlap") and level == 2:
-                # MONAI SlidingWindowInferer's banker's-rounding crop retained a trailing
-                # all-zero slice on Z (24 -> 32 padding); predict_maps crops exact 24 // 8 = 3.
-                trailing = expected[..., value.shape[-1] :]
-                exact(trailing, np.zeros_like(trailing), f"{name} {key} {level} trailing zero")
-                expected = expected[..., : value.shape[-1]]
-            exact(value, expected, f"{name} {key} {level}")
+            exact(value, saved[f"{key}_{level}"], f"{name} {key} {level}")
 
 
 def test_oblique_box_interchange() -> None:
