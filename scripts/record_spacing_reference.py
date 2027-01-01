@@ -83,8 +83,8 @@ def main() -> None:
         importlib.import_module("monai.transforms").Spacing,
     )
 
-    if monai_version != "1.6.0" or not torch.__version__.startswith("2.13."):
-        raise ValueError("MONAI 1.6.0 and Torch 2.13 are required")
+    if monai_version != "1.6.1" or not torch.__version__.startswith("2.13."):
+        raise ValueError("MONAI 1.6.1 and Torch 2.13 are required")
     ct = np.asarray(
         nib_api.load(Path.home() / ".cache/medmlx/test-data/hcc_063_ct.nii.gz").dataobj,
         dtype=np.float32,
@@ -96,6 +96,7 @@ def main() -> None:
     metadata = cast(dict[str, object], json.loads(raw_meta))
     metadata["image_source"] = "HCC-TACE-Seg HCC_063 contrast CT"
     metadata.pop("seed", None)
+    metadata.update(monai=monai_version, torch=torch.__version__, numpy=np.__version__)
     saved["metadata"] = np.asarray(json.dumps(metadata, allow_nan=False))
     for case in cases:
         name = str(case)

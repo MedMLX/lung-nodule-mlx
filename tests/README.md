@@ -5,7 +5,7 @@ tracked NIfTI headers specify controlled test geometries; they do not describe
 the original patient's geometry.
 
 Run `scripts/record_spacing_reference.py`, `scripts/record_windows_reference.py`,
-and `scripts/record_retinanet_reference.py` with MONAI 1.6.0 and Torch 2.13.
+and `scripts/record_retinanet_reference.py` with MONAI 1.6.1 and Torch 2.13.
 The RetinaNet recorder takes `--bundle` pointing to the pinned
 `9d6622fda0e52be0a4155fed2e0afb9c17bcd80b` bundle snapshot and also needs the
 project's test dependencies. Run `scripts/record_runner_reference.py` with the

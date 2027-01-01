@@ -26,7 +26,7 @@ Detect lung nodule candidates in 3D chest CT scans with MONAI RetinaNet.
 
 | Model | Weights download | Peak MLX memory | Measured on |
 | :--- | ---: | ---: | :--- |
-| `lung-nodule` | 85 MB | 5.9 GB | 512×512×281 chest CT resampled to the model grid |
+| `lung-nodule` | 84 MB | 5.9 GB | 512×512×281 chest CT resampled to the model grid |
 
 ## Install
 

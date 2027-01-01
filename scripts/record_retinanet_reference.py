@@ -69,8 +69,8 @@ def main() -> None:
         "--ct", type=Path, default=Path.home() / ".cache/medmlx/test-data/hcc_063_ct.nii.gz"
     )
     args = parser.parse_args()
-    if monai_version != "1.6.0" or not torch.__version__.startswith("2.13."):
-        raise ValueError("MONAI 1.6.0 and Torch 2.13 are required")
+    if monai_version != "1.6.1" or not torch.__version__.startswith("2.13."):
+        raise ValueError("MONAI 1.6.1 and Torch 2.13 are required")
     if args.bundle.name != BUNDLE_REVISION:
         raise ValueError("Supply the pinned lung-nodule bundle snapshot")
     config = config_parser_cls()

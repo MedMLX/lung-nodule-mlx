@@ -48,8 +48,8 @@ def main() -> None:
         Callable[..., _Inferer], importlib.import_module("monai.inferers").SlidingWindowInferer
     )
 
-    if monai_version != "1.6.0" or not torch.__version__.startswith("2.13."):
-        raise ValueError("MONAI 1.6.0 and Torch 2.13 are required")
+    if monai_version != "1.6.1" or not torch.__version__.startswith("2.13."):
+        raise ValueError("MONAI 1.6.1 and Torch 2.13 are required")
     ct = np.asarray(
         load_nifti(Path.home() / ".cache/medmlx/test-data/hcc_063_ct.nii.gz").dataobj,
         dtype=np.float32,
