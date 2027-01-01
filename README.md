@@ -7,7 +7,7 @@ Detect lung nodule candidates in 3D chest CT scans with MONAI RetinaNet.
 [![PyPI](https://img.shields.io/pypi/v/lung-nodule-mlx)](https://pypi.org/project/lung-nodule-mlx/)
 [![Python](https://img.shields.io/pypi/pyversions/lung-nodule-mlx)](https://pypi.org/project/lung-nodule-mlx/)
 [![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/lung-nodule-mlx.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/lung-nodule-mlx/blob/v0.4.1/LICENSE)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/lung-nodule-mlx/blob/v0.4.2/LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-weights-yellow)](https://huggingface.co/MedMLX/retinanet-lung-nodule-mlx)
 [![MedMLX](https://img.shields.io/badge/MedMLX-A51C30)](https://github.com/MedMLX/medmlx)
@@ -36,7 +36,7 @@ create a virtual environment with [uv](https://docs.astral.sh/uv/getting-started
 ```bash
 uv venv --python 3.13
 source .venv/bin/activate
-uv pip install "lung-nodule-mlx>=0.4.1"
+uv pip install "lung-nodule-mlx>=0.4.2"
 ```
 
 ## Run
@@ -126,7 +126,7 @@ For the CLI and MCP server, install the `vision` group in an isolated tool
 environment. Skip the install if you already have `medmlx[all,mcp]`.
 
 ```sh
-uv tool install --python 3.13 "medmlx[vision,mcp]>=0.17.0"
+uv tool install --python 3.13 "medmlx[vision,mcp]>=0.18.0"
 medmlx doctor lung-nodule
 medmlx describe lung-nodule
 ```
@@ -139,4 +139,4 @@ medmlx run lung-nodule image_path=ct.nii.gz output_dir=outputs/cli-nodules
 
 ## License
 
-[Apache-2.0](https://github.com/MedMLX/lung-nodule-mlx/blob/v0.4.1/LICENSE). See [third-party notices](https://github.com/MedMLX/lung-nodule-mlx/blob/v0.4.1/THIRD_PARTY_NOTICES.md). Model weights retain their publisher terms.
+[Apache-2.0](https://github.com/MedMLX/lung-nodule-mlx/blob/v0.4.2/LICENSE). See [third-party notices](https://github.com/MedMLX/lung-nodule-mlx/blob/v0.4.2/THIRD_PARTY_NOTICES.md). Model weights retain their publisher terms.
